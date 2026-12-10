@@ -99,6 +99,23 @@ class BaseTask(LightningModule, ABC):
     def validation_step(self, batch, batch_idx: int):
         self._shared_step(batch, batch_idx, "val")
 
+    def on_train_epoch_start(self) -> None:
+        self._reset_metrics("train")
+
+    def on_validation_epoch_start(self) -> None:
+        self._reset_metrics("val")
+
+    def _reset_metrics(self, split: str) -> None:
+        """
+        Clear one split's stored metric state. The logged values are per-batch, so this state is
+        never read, but without a reset it grows across epochs and some metrics copy it every step.
+        Input:
+            split: str - "train" or "val"
+        """
+        mc = getattr(self, f"{split}_metrics", None)
+        if mc is not None:
+            mc.reset()
+
     def on_train_batch_end(self, outputs, batch, batch_idx, unused=0) -> None:
         if self.use_ema:
             self.ema.update()
