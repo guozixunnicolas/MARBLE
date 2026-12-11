@@ -1,0 +1,40 @@
+# JukeMIR's probe grid (Castellon et al., ISMIR 2021; jukemir/probe/__init__.py, _PAPER_GRID), applied on top
+# of a MARBLE probe config by `python -m marble.grid_search.run`. That config supplies only what defines the task:
+# number of classes (decoder out_dim), loss, metrics and the monitored validation metric (its EarlyStopping
+# monitor). How probes are trained comes from `grid` and `training` below and is the same for every task and
+# encoder; the config's own trainer, optimizer and lr_scheduler values are not used.
+#
+# Every combination of the grid's values is one probe. MARBLE's MLPDecoder has dropout only after hidden layers,
+# so for linear probes (hidden_layers: []) the dropout values are identical settings and are collapsed: 144
+# distinct settings per layer instead of JukeMIR's 216.
+grid:
+  layer: [each, weighted_sum]           # each = every encoder layer on its own (LayerSelector); weighted_sum =
+                                        # MARBLE's LayerWeightedSum over all layers
+  standardize: [false, true]            # z-score each feature with training-split statistics (sklearn StandardScaler)
+  hidden_layers: [[], [512]]            # MARBLE: MLPDecoder hidden_layers; [] = linear probe
+  batch_size: [64, 256]                 # MARBLE: data batch_size x trainer.accumulate_grad_batches x GPUs (DDP)
+  lr: [1.0e-5, 1.0e-4, 1.0e-3]          # MARBLE: optimizer lr
+  dropout: [0.25, 0.5, 0.75]            # MARBLE: MLPDecoder dropout
+  weight_decay: [0.0, 1.0e-4, 1.0e-3]   # MARBLE: optimizer weight_decay (Adam, added to the gradient)
+
+# MARBLE's 60 probe configs mostly agree: 
+# Where they disagree (by task or encoder), we take the most tolerant value:
+training:
+  seed: 1234                    # all 60
+  precision: bf16               # autocast while training probes [bf16 x56, 32 x3 (ChromaTA), 16 x1 (CLaMP3)]
+  max_epochs: 100               # most tolerant [20 x20, 50 x36, 100 x4]
+  activation: torch.nn.ReLU     # after each hidden layer; all 60
+  optimizer:                    # torch.optim.Adam at torch defaults; all 60
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+  early_stopping:               # Lightning EarlyStopping
+    patience: 20                # most tolerant [10 x45, 20 x15]
+    min_delta: 0.0              # all 60 (Lightning default)
+  lr_plateau:                   # torch ReduceLROnPlateau
+    factor: 0.5                 # most tolerant, the smaller drop [0.1 x13, 0.5 x47]
+    patience: 6                 # most tolerant [3 x25, 5 x28, 6 x7]
+    threshold: 1.0e-4           # this and the rest: all 60 (torch defaults)
+    threshold_mode: rel
+    cooldown: 0
+    min_lr: 0.0
+    eps: 1.0e-8
