@@ -241,7 +241,7 @@ def train_stack(model: StackedProbes, opt: StackedAdam, plateau: StackedPlateau 
         batch_size: clips per optimiser step; max_epochs: MARBLE's trainer.max_epochs
     Output:
         dict of per-probe results, row p for probe p (T = test tracks, C = classes):
-            best_val:         [P] float64, best validation score (monitor, per track) over the probe's epochs
+            best_val:         [P] float64, best validation score (monitor; see VALIDATE_PER_SONG) over its epochs
             best_epoch:       [P] long, the epoch (from 0) of that score
             best_test_logits: [P, T, C] test track logits (mean of clip logits) at the probe's best epoch
             last_val:         [P] float64, validation score at the probe's last epoch (epochs - 1)

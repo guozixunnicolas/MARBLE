@@ -4,9 +4,10 @@ layer and on MARBLE's learned layer weighted sum, trained in a few stacks at onc
 
 The probe config supplies only what defines the task: number of classes, loss, metrics and the monitored
 validation metric. How probes are trained (the grid, and seed, precision, epochs, activation, Adam, early stopping
-and ReduceLROnPlateau) comes from the grid file and is the same for every task and encoder. Two further
-departures from MARBLE's stock loop: validation scores tracks (mean of clip logits, as MARBLE's test does)
-instead of clips, and each probe is tested at its best validation epoch instead of its last.
+and ReduceLROnPlateau) comes from the grid file and is the same for every task and encoder. Validation scores
+per segment or per song as the task's MARBLE probe does (VALIDATE_PER_SONG); test scores per song (the mean of
+each song's segment logits).
+Each probe is tested at its last epoch, as in MARBLE, and also at its best validation epoch.
 
 Selection uses validation only. Test scores are computed only for the selected probes: the best overall, the
 best learned weighted sum and the best probe of each layer.
@@ -30,7 +31,7 @@ from marble.core.utils import instantiate_from_config
 from marble.grid_search.extract import SPLITS, git_state
 from marble.grid_search.utils import (get_all_probe_settings, group_batchable_settings, load_yaml, merge_cfg,
                                       validation_summary)
-from marble.grid_search.scoring import TrackMerger, metric_score, score_table, table_score
+from marble.grid_search.scoring import LOSSES, VALIDATE_PER_SONG, TrackMerger, metric_score, monitor_scorer
 from marble.grid_search.stacked import (StackedAdam, StackedEarlyStop, StackedPlateau, StackedProbes, predict,
                                         train_stack)
 
@@ -54,27 +55,29 @@ def get_parallel_standardized_data(cache: dict, device: torch.device) -> dict:
             for s in SPLITS}
 
 
-def per_probe_loss(task_cfg: dict) -> callable:
+def per_probe_loss(loss_cfg: dict, float_targets: bool) -> callable:
     """
-    The config's losses (summed, as BaseTask does), averaged per probe.
+    The task's loss, averaged over all its elements per probe (= the loss's reduction "mean").
     Input:
-        task_cfg: probe config
+        loss_cfg: {"class_path", "init_args"} of the task's loss
+        float_targets: cast targets to the logits' dtype (LOSSES), as MARBLE's multi-label probe does
+            (`y.to(logits.dtype)`); False keeps class indices
     Output:
-        P: the number of probes 
+        P: the number of probes
         B: the batch size
-        C: the number of classes
-        function (logits [P, B, C], y [P, B]) -> [P]
+        C: the number of classes, tags or regression outputs
+        function (logits [P, B, C], y [P, B] classes or [P, B, C] tags / targets) -> [P]
     """
-    fns = []
-    for loss_cfg in task_cfg["model"]["init_args"]["losses"]:
-        loss_cfg = copy.deepcopy(loss_cfg)
-        loss_cfg.setdefault("init_args", {})["reduction"] = "none"
-        fns.append(instantiate_from_config(loss_cfg))
+    loss_cfg = copy.deepcopy(loss_cfg)
+    loss_cfg.setdefault("init_args", {})["reduction"] = "none"
+    fn = instantiate_from_config(loss_cfg)
 
     def loss(logits, y):
         n_probes, b = logits.shape[:2]
-        return sum(fn(logits.reshape(n_probes * b, -1), y.reshape(n_probes * b)).view(n_probes, -1).mean(dim=1)
-                   for fn in fns)
+        logits = logits.reshape(n_probes * b, *logits.shape[2:])
+        y = y.reshape(n_probes * b, *y.shape[2:])
+        y = y.to(logits.dtype) if float_targets else y
+        return fn(logits, y).view(n_probes, -1).mean(dim=1)
     return loss
 
 
@@ -132,14 +135,13 @@ def evaluate_all_probes(model: StackedProbes, data: dict) -> tuple[torch.Tensor,
     After an epoch: every probe's validation score, and its test track logits.
     Input:
         model: StackedProbes of P probes
-        data: from main(): input, validation_merger, test_merger, table_all_probes
+        data: from main(): input, validation_merger, test_merger, output_transform, monitor_scorer
     Output:
-        val: [P] float64, validation score per track (the monitor metric)
+        val: [P] float64, the monitored metric per validation segment or song (see VALIDATE_PER_SONG)
         test: [P, T, C] test track logits (mean of clip logits)
     """
-    val_logits = predict(model, data["input"]["val"])                                  # [P, N_val, C]
-    val_preds = data["validation_merger"].merge(val_logits).argmax(-1)                  # [P, T_val]
-    val = table_score(data["table_all_probes"], val_preds, data["validation_merger"].labels)
+    val_logits = data["validation_merger"].merge(predict(model, data["input"]["val"]))  # [P, segments or songs, C]
+    val = data["monitor_scorer"](data["output_transform"](val_logits), data["validation_merger"].labels)
     test = data["test_merger"].merge(predict(model, data["input"]["test"]))
     return val, test
 
@@ -164,14 +166,18 @@ def main() -> None:
 
     # 2. Static input for each probe
     cache = {s: torch.load(Path(args.cache_dir) / f"{s}.pt") for s in SPLITS}
+    (loss_cfg,) = task_cfg["model"]["init_args"]["losses"]   # e.g. torch.nn.CrossEntropyLoss
+    loss_info = LOSSES[loss_cfg["class_path"]]               # e.g. {"float_targets": True, "transform": torch.sigmoid}
+    per_song = task_cfg["model"]["class_path"] in VALIDATE_PER_SONG
+    val_keys = cache["val"]["keys"] if per_song else range(len(cache["val"]["keys"]))   # a key per segment: no merging
     data = {
         "input": get_parallel_standardized_data(cache, device),
         "label": cache["train"]["labels"].to(device),
-        "validation_merger": TrackMerger(cache["val"]["keys"], cache["val"]["labels"]).to(device), #TODO: need better naming in cache
+        "validation_merger": TrackMerger(val_keys, cache["val"]["labels"]).to(device), #TODO: need better naming in cache
         "test_merger": TrackMerger(cache["test"]["keys"], cache["test"]["labels"]).to(device), #TODO: need better naming in cache
-        "table_all_probes": score_table(task_cfg["model"]["init_args"]["metrics"]["val"][train_cfg["monitor_metric"]], #TODO: Each epoch, every probe needs a validation score: it drives early stopping, the learning-rate drops and best-epoch tracking.
-                             train_cfg["out_dim"]),
-        "loss_all_probes": per_probe_loss(task_cfg),
+        "output_transform": loss_info["transform"],           # applied before metrics: sigmoid / identity
+        "monitor_scorer": monitor_scorer(task_cfg["model"]["init_args"]["metrics"]["val"][train_cfg["monitor_metric"]]), #TODO: Each epoch, every probe needs a validation score: it drives early stopping, the learning-rate drops and best-epoch tracking.
+        "loss_all_probes": per_probe_loss(loss_cfg, loss_info["float_targets"]),
     }
 
     # 3. Expand the grid into probe settings
@@ -212,7 +218,7 @@ def main() -> None:
 
     def test_scores(i: int) -> dict:
         """Probe i's test metrics under each protocol."""
-        return {protocol: {m: metric_score(mcfg, results[logits_key][i], test_labels)
+        return {protocol: {m: metric_score(mcfg, data["output_transform"](results[logits_key][i]), test_labels)
                            for m, mcfg in test_metrics.items()}
                 for protocol, (_, logits_key) in protocols.items()}
 
@@ -233,8 +239,9 @@ def main() -> None:
         "config": args.config, "grid": args.grid, "cache_dir": args.cache_dir,
         "cache_meta": json.loads((Path(args.cache_dir) / "meta.json").read_text()),
         "marble": git_state(), "device": torch.cuda.get_device_name() if device.type == "cuda" else "cpu",
-        "selection": f"{train_cfg['monitor']} on tracks (mean clip logits); best_epoch: each probe tested at its "
-                     "best validation epoch, last_epoch: at its last epoch (as MARBLE)",
+        "selection": f"{train_cfg['monitor']} per validation {'song (mean segment logits)' if per_song else 'segment'} "
+                     "(as MARBLE); best_epoch: each probe tested at its best validation epoch, last_epoch: at its "
+                     "last epoch (as MARBLE)",
         "train_cfg": train_cfg, "stacks": timing, "winners": winners,
         "probes": validation_summaries,
     }
