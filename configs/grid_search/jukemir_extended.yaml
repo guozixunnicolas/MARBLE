@@ -1,0 +1,35 @@
+# JukeMIR's probe grid (configs/grid_search/jukemir.yaml) extended along the two directions where the best probes
+# sat at the grid's edge on GiantSteps: larger learning rates, and larger MLPs. Everything else, including the
+# training section, is identical, so this grid contains jukemir.yaml's 144 settings per layer and adds 456:
+# linear 2 x 2 x 5 x 3 = 60 and MLP 3 sizes x 2 x 2 x 5 x 3 x 3 = 540, 600 settings per layer.
+grid:
+  layer: [each, weighted_sum]           # each = every encoder layer on its own (LayerSelector); weighted_sum =
+                                        # MARBLE's LayerWeightedSum over all layers
+  standardize: [false, true]            # z-score each feature with training-split statistics (sklearn StandardScaler)
+  hidden_layers: [[], [512], [1024], [512, 512]]   # MARBLE: MLPDecoder hidden_layers; [] = linear
+  batch_size: [64, 256]                 # MARBLE: data batch_size x trainer.accumulate_grad_batches x GPUs (DDP)
+  lr: [1.0e-5, 1.0e-4, 1.0e-3, 3.0e-3, 1.0e-2]      # MARBLE: optimizer lr
+  dropout: [0.25, 0.5, 0.75]            # MARBLE: MLPDecoder dropout
+  weight_decay: [0.0, 1.0e-4, 1.0e-3]   # MARBLE: optimizer weight_decay (Adam, added to the gradient)
+
+# MARBLE's 60 probe configs mostly agree: 
+# Where they disagree (by task or encoder), we take the most tolerant value:
+training:
+  seed: 1234                    # all 60
+  precision: bf16               # autocast while training probes [bf16 x56, 32 x3 (ChromaTA), 16 x1 (CLaMP3)]
+  max_epochs: 100               # most tolerant [20 x20, 50 x36, 100 x4]
+  activation: torch.nn.ReLU     # after each hidden layer; all 60
+  optimizer:                    # torch.optim.Adam at torch defaults; all 60
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+  early_stopping:               # Lightning EarlyStopping
+    patience: 20                # most tolerant [10 x45, 20 x15]
+    min_delta: 0.0              # all 60 (Lightning default)
+  lr_plateau:                   # torch ReduceLROnPlateau
+    factor: 0.5                 # most tolerant, the smaller drop [0.1 x13, 0.5 x47]
+    patience: 6                 # most tolerant [3 x25, 5 x28, 6 x7]
+    threshold: 1.0e-4           # this and the rest: all 60 (torch defaults)
+    threshold_mode: rel
+    cooldown: 0
+    min_lr: 0.0
+    eps: 1.0e-8
