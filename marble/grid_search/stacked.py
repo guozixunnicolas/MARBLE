@@ -2,15 +2,19 @@
 Many MARBLE probe heads trained at once on cached features. Every parameter carries a leading probe
 dimension P, and each probe has its own layer choice, standardisation, dropout, learning rate and weight decay.
 
-Probe by probe, a stack reproduces what MARBLE trains for one setting on time-averaged features:
-    LayerSelector([layer]) or LayerWeightedSum -> TimeAvgPool -> MLPDecoder,
-    optimised with torch Adam, torch ReduceLROnPlateau and Lightning EarlyStopping (mode "max").
+Probe by probe, a stack reproduces what MARBLE trains for one setting, on rows of cached features:
+    clip-level tasks, one row per segment (time-averaged): LayerSelector([layer]) or LayerWeightedSum -> TimeAvgPool
+        -> MLPDecoder;
+    frame-level tasks, one row per frame: LayerSelector([layer]) or LayerWeightedSum -> MLPDecoderKeepTime
+        (the same MLP on every frame);
+optimised with torch Adam, torch ReduceLROnPlateau and Lightning EarlyStopping (mode "max").
 Probes never share numbers: each probe's loss reaches only its own parameters, and every optimiser and schedule
 update is elementwise with per-probe values. Settings that change array shapes (hidden layers, batch size) are
 shared within a stack.
 """
 import math
-from typing import Callable
+from dataclasses import dataclass
+from typing import Callable, Iterable
 
 import torch
 from torch import nn
@@ -33,10 +37,10 @@ def dropout(x: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
     """
     nn.Dropout with one drop probability per probe.
     Input:
-        x: [P, B, D]
+        x: [P, R, D]
         p: [P, 1, 1] drop probability of each probe, in [0, 1)
     Output:
-        [P, B, D]: each value zeroed with probability p, the rest scaled by 1 / (1 - p)
+        [P, R, D]: each value zeroed with probability p, the rest scaled by 1 / (1 - p)
     """
     return x * (torch.rand_like(x) >= p) / (1 - p)
 
@@ -61,11 +65,11 @@ class StackedProbes(nn.Module):
         """
         super().__init__()
         num_probes = len(layer)
-        # [P, 1], so that per-probe values broadcast against each probe's [B] clips when indexing x
-        self.register_buffer("layer", layer[:, None])
-        self.register_buffer("standardize", standardize.long()[:, None])         # 0 raw, 1 z-scored: x's first axis
-        self.register_buffer("single_layer_probes", torch.nonzero(layer >= 0).squeeze(1))   # positions
-        self.register_buffer("weighted_sum_probes", torch.nonzero(layer < 0).squeeze(1))    # positions
+        self.register_buffer("layer", layer)
+        self.register_buffer("standardize", standardize.long())                  # 0 raw, 1 z-scored: x's first axis
+        self.register_buffer("single_layer_probes", torch.nonzero(layer >= 0).squeeze(1))                # positions
+        self.register_buffer("weighted_sum_raw", torch.nonzero((layer < 0) & ~standardize).squeeze(1))   # positions
+        self.register_buffer("weighted_sum_zscored", torch.nonzero((layer < 0) & standardize).squeeze(1))
         self.register_buffer("drop", drop.float().view(-1, 1, 1))
         # LayerWeightedSum is Conv1d(L, 1, kernel_size=1): one weight per layer and a bias. Every probe gets a row, so
         # every parameter has P rows; only weighted-sum probes use theirs, the others never affect the output.
@@ -77,32 +81,31 @@ class StackedProbes(nn.Module):
         self.activation = activation
         self.autocast_dtype = autocast_dtype
 
-    def forward(self, x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
+        Every probe on the same rows.
         Input:
-            x: [2, N, L, H] - raw (0) and z-scored (1), N: number of training data, L: encoder layers, H: hidden size
-            idx: [P, B] - [Probe, Batch_size]
+            x: [2, R, L, H] - raw (0) and z-scored (1) features; R rows (segments, or frames), L encoder layers,
+               H hidden size
         Output:
-            [P, B, out_dim] logits (dropout only in training mode)
+            [P, R, out_dim] logits (dropout only in training mode)
         """
-        if idx.dim() == 1:
-            idx = idx.expand(len(self.layer), -1)
-        single, mixed = self.single_layer_probes, self.weighted_sum_probes
+        single = self.single_layer_probes
         with torch.autocast(x.device.type, dtype=self.autocast_dtype, enabled=self.autocast_dtype is not None):
-            h = x.new_empty(*idx.shape, x.shape[-1])                                 # [P, B, H]: each probe's input
-            h[single] = x[self.standardize[single], idx[single], self.layer[single]]                 # LayerSelector
-            h[mixed] = (torch.einsum("pblh,pl->pbh", x[self.standardize[mixed], idx[mixed]],
-                                     self.mix_weight[mixed])
-                        + self.mix_bias[mixed, None, None]).to(h.dtype)                          # LayerWeightedSum
+            h = x.new_empty(len(self.layer), x.shape[1], x.shape[-1])                # [P, R, H]: each probe's input
+            h[single] = x[self.standardize[single], :, self.layer[single]]                           # LayerSelector
+            for s, mixed in enumerate((self.weighted_sum_raw, self.weighted_sum_zscored)):         # LayerWeightedSum
+                h[mixed] = (torch.einsum("rlh,pl->prh", x[s], self.mix_weight[mixed])
+                            + self.mix_bias[mixed, None, None]).to(h.dtype)
             # MARBLE's MLPDecoder: (Linear -> activation -> Dropout) per hidden layer, then Linear to the logits.
             # With d = [H, *hidden_layers, out_dim]: weights[i] [P, d[i], d[i+1]], biases[i] [P, 1, d[i+1]].
             for i, (w, b) in enumerate(zip(self.weights, self.biases)):
-                h = torch.baddbmm(b, h, w)          # per probe h[p] @ w[p] + b[p]: [P, B, d[i]] -> [P, B, d[i+1]]
+                h = torch.baddbmm(b, h, w)          # per probe h[p] @ w[p] + b[p]: [P, R, d[i]] -> [P, R, d[i+1]]
                 if i < len(self.weights) - 1:       # a hidden layer (every Linear but the last)
-                    h = self.activation(h)          # e.g. ReLU, [P, B, d[i+1]]
+                    h = self.activation(h)          # e.g. ReLU, [P, R, d[i+1]]
                     if self.training:               # only in training mode (model.train()), off for evaluation
                         h = dropout(h, self.drop)   # each probe with its own rate, self.drop [P, 1, 1]
-        return h                                    # [P, B, out_dim] logits (bf16 under autocast)
+        return h                                    # [P, R, out_dim] logits (bf16 under autocast)
 
 
 class StackedAdam:
@@ -207,89 +210,93 @@ class StackedEarlyStop:
         return ~self.stopped
 
 
-@torch.no_grad()
-def predict(model: StackedProbes, x: torch.Tensor, chunk: int = 256) -> torch.Tensor:
-    """
-    Logits of every probe on every clip of a split, without dropout.
-    Input:
-        model: StackedProbes in eval mode
-        x: [2, N, L, H] features of the split
-        chunk: clips per forward pass (memory)
-    Output:
-        [P, N, out_dim], in x's dtype
-    """
-    n = x.shape[1]
-    out = []
-    for start in range(0, n, chunk):
-        idx = torch.arange(start, min(start + chunk, n), device=x.device)
-        out.append(model(x, idx).to(x.dtype))
-    return torch.cat(out, dim=1)
+@dataclass
+class ProbeGroup:
+    """One stack of probes, with its optimiser, learning-rate schedule, early stopping and batch size."""
+    model: StackedProbes
+    optimizer: StackedAdam
+    plateau: StackedPlateau
+    early_stop: StackedEarlyStop
+    batch_size: int
 
 
-def train_stack(model: StackedProbes, opt: StackedAdam, plateau: StackedPlateau | None, stop: StackedEarlyStop,
-                train_x: torch.Tensor, train_y: torch.Tensor, loss_fn: Callable, evaluate: Callable,
-                batch_size: int, max_epochs: int) -> dict:
+def train_stacks(stacks: list[ProbeGroup], epoch_batches: Callable[[int], Iterable], normalize: Callable,
+                 loss_fn: Callable, evaluate: Callable, max_epochs: int) -> list[dict]:
     """
-    Train one stack with MARBLE's loop: each epoch every probe sees all training clips once, in its own random
-    order; after each epoch the validation score updates, probe by probe, the best epoch, the learning-rate
-    schedule and early stopping. Stopped probes keep their parameters while the others continue.
+    Train stacks with MARBLE's loop, reading the training data once per epoch for all of them: every epoch draws
+    one random order of the training segments, shared by every probe, and reads it in batches of the largest batch
+    size; a stack with a smaller batch size takes consecutive slices of each batch, which gives exactly the batches
+    of its own size in that order. After each epoch the validation score of each probe updates its best epoch,
+    learning-rate schedule and early stopping. Stopped probes keep their parameters while the others continue.
     Input:
-        model, opt, plateau, stop: the stack, its optimiser, schedule (None = constant lr) and early stopping
-        train_x: [2, N, L, H] training features (raw, z-scored); train_y: [N, ...] labels
-        loss_fn: (logits [P, B, C], y [P, B, ...]) -> [P] mean loss of each probe
-        evaluate: model -> (val score [P] float64, test track logits [P, T, C])
-        batch_size: clips per optimiser step; max_epochs: MARBLE's trainer.max_epochs
+        stacks: the stacks; every batch size must divide the largest
+        epoch_batches: function (batch size) -> iterable of (feats, labels) batches of segments in a new random order
+        normalize: function (feats, labels) -> (x [2, R, L, H], y [R, ...]) on the device, raw and z-scored
+            features (run.normalize_data)
+        loss_fn: (logits [P, R, C], y [R, ...]) -> [P] mean loss of each probe
+        evaluate: function (list of models) -> list of [P] float64 validation scores, one per model
+        max_epochs: MARBLE's trainer.max_epochs
     Output:
-        dict of per-probe results, row p for probe p (T = test tracks, C = classes):
-            best_val:         [P] float64, best validation score (monitor; see VALIDATE_PER_SONG) over its epochs
-            best_epoch:       [P] long, the epoch (from 0) of that score
-            best_test_logits: [P, T, C] test track logits (mean of clip logits) at the probe's best epoch
-            last_val:         [P] float64, validation score at the probe's last epoch (epochs - 1)
-            last_test_logits: [P, T, C] test track logits at the probe's last epoch, the weights MARBLE tests
-                              (LoadLatestCheckpointCallback). Stopped probes are frozen, so the final evaluation
-                              gives every probe its own last epoch
-            epochs:           [P] long, epochs the probe trained before it stopped
-            stopped:          [P] bool, True if early stopping ended it (no improvement for `patience` epochs, or
-                              a non-finite score), False if it reached max_epochs
-            val_curve:        [P, max_epochs] float64, validation score after each of the probe's epochs, NaN after
-                              its last
+        one dict per stack, row p for probe p:
+            best_val:    [P] float64, best validation score (monitor; see VALIDATE_PER_SONG) over its epochs
+            best_epoch:  [P] long, the epoch (from 0) of that score
+            last_val:    [P] float64, validation score at the probe's last epoch (epochs - 1)
+            epochs:      [P] long, epochs the probe trained before it stopped
+            stopped:     [P] bool, True if early stopping ended it (no improvement for `patience` epochs, or a
+                         non-finite score), False if it reached max_epochs
+            val_curve:   [P, max_epochs] float64, validation score after each of the probe's epochs, NaN after its last
+            best_params: {parameter name: [P, ...]}, each probe's parameters at its best epoch
+            last_params: {parameter name: [P, ...]}, each probe's parameters at its last epoch, the weights MARBLE
+                         tests (LoadLatestCheckpointCallback)
     Example:
-        GiantSteps, our encoder, group ((512,), 64): P = 1404, T = 604, C = 24
+        GiantSteps, our encoder, JukeMIR grid: 4 stacks (linear / MLP[512] x batch 64 / 256), P = 468 or 1404
     """
-    n_probes, n = len(opt.lr), train_x.shape[1]
-    device = train_x.device
-    best_val = torch.full((n_probes,), -math.inf, dtype=torch.float64, device=device)
-    best_epoch = torch.full((n_probes,), -1, dtype=torch.long, device=device)
-    epochs = torch.zeros(n_probes, dtype=torch.long, device=device)
-    active = torch.ones(n_probes, dtype=torch.bool, device=device)
-    val_curve = torch.full((n_probes, max_epochs), math.nan, dtype=torch.float64, device=device)
-    best_test_logits = None
+    largest = max(stack.batch_size for stack in stacks)
+    if any(largest % stack.batch_size for stack in stacks):
+        raise ValueError(f"every batch size must divide the largest ({largest})")
+    records = []
+    for stack in stacks:
+        n, device = len(stack.optimizer.lr), stack.optimizer.lr.device
+        records.append({
+            "best_val": torch.full((n,), -math.inf, dtype=torch.float64, device=device),
+            "best_epoch": torch.full((n,), -1, dtype=torch.long, device=device),
+            "epochs": torch.zeros(n, dtype=torch.long, device=device),
+            "active": torch.ones(n, dtype=torch.bool, device=device),
+            "val_curve": torch.full((n, max_epochs), math.nan, dtype=torch.float64, device=device),
+            "best_params": {name: p.detach().clone() for name, p in stack.model.named_parameters()},
+        })
     for epoch in range(max_epochs):
-        model.train()
-        order = torch.rand(n_probes, n, device=device).argsort(dim=1)               # each probe's shuffle
-        for start in range(0, n, batch_size):
-            idx = order[:, start:start + batch_size]                                  # [P, B]
-            logits = model(train_x, idx)
-            loss = loss_fn(logits.float(), train_y[idx]).sum()                        # sum: each probe its own gradient
-            model.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step(active)
-        epochs += active
-        model.eval()
-        val, test = evaluate(model)
-        improved = val > best_val
-        best_val = torch.where(improved, val, best_val)
-        best_epoch = torch.where(improved, epoch, best_epoch)
-        best_test_logits = (test if best_test_logits is None
-                            else torch.where(improved[:, None, None], test, best_test_logits))
-        val_curve[:, epoch] = torch.where(active, val, math.nan)                    # probes that trained this epoch
-        if plateau is not None:
-            plateau.step(val)
-        active = stop.step(val)
-        if not active.any():
+        live = [k for k, record in enumerate(records) if record["active"].any()]
+        if not live:
             break
-    return {
-        "best_val": best_val, "best_epoch": best_epoch, "epochs": epochs, "stopped": stop.stopped.clone(),
-        "val_curve": val_curve, "best_test_logits": best_test_logits,
-        "last_val": val, "last_test_logits": test,       # final evaluation = each probe's last epoch
-    }
+        for k in live:
+            stacks[k].model.train()
+        for feats, labels in epoch_batches(largest):
+            for size in sorted({stacks[k].batch_size for k in live}):
+                for start in range(0, len(labels), size):
+                    x, y = normalize(feats[start:start + size], labels[start:start + size])
+                    for k in live:
+                        if stacks[k].batch_size == size:
+                            loss = loss_fn(stacks[k].model(x).float(), y).sum()   # sum: each probe its own gradient
+                            stacks[k].model.zero_grad(set_to_none=True)
+                            loss.backward()
+                            stacks[k].optimizer.step(records[k]["active"])
+        vals = evaluate([stacks[k].model for k in live])
+        for k, val in zip(live, vals):
+            stack, record = stacks[k], records[k]
+            record["epochs"] += record["active"]
+            improved = (val > record["best_val"]) & record["active"]                  # stopped probes are frozen
+            record["best_val"] = torch.where(improved, val, record["best_val"])
+            record["best_epoch"] = torch.where(improved, epoch, record["best_epoch"])
+            for name, p in stack.model.named_parameters():
+                best = record["best_params"][name]
+                best.copy_(torch.where(improved.view(-1, *[1] * (p.dim() - 1)), p.detach(), best))
+            record["val_curve"][:, epoch] = torch.where(record["active"], val, math.nan)   # probes trained this epoch
+            stack.plateau.step(val)
+            record["active"] = stack.early_stop.step(val)
+            record["last_val"] = val                    # stopped probes are frozen: their last epoch's score
+    for stack, record in zip(stacks, records):
+        del record["active"]
+        record["stopped"] = stack.early_stop.stopped.clone()
+        record["last_params"] = {name: p.detach() for name, p in stack.model.named_parameters()}
+    return records

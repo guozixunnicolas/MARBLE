@@ -1,19 +1,22 @@
 """
 Tests for marble.grid_search:
-    - a stack of probes trains exactly like MARBLE's own modules (LayerSelector / LayerWeightedSum, TimeAvgPool,
-      MLPDecoder) trained one by one with torch Adam;
-    - train_stack (epochs, shuffles, plateau, early stopping, best and last epoch) matches the same probes trained
-      one at a time with torch Adam, ReduceLROnPlateau and Lightning EarlyStopping, with cross-entropy (GS) and
-      with BCE on multi-hot tags (MTT), both through per_probe_loss;
+    - a stack of probes trains exactly like MARBLE's own modules trained one by one with torch Adam: clip-level
+      (LayerSelector / LayerWeightedSum, TimeAvgPool, MLPDecoder, cross-entropy) and frame-level (MLPDecoderKeepTime,
+      ChordCrossEntropyLoss, one row per frame);
+    - train_stacks (two batch sizes sharing one data pass, shuffles, plateau, early stopping, best and last epoch)
+      matches the same probes trained one at a time with torch Adam, ReduceLROnPlateau and Lightning EarlyStopping,
+      with cross-entropy (GS) and with BCE on multi-hot tags (MTT);
     - per-probe dropout, ReduceLROnPlateau and EarlyStopping behave like nn.Dropout, torch and Lightning;
-    - lookup-table scores equal the GiantSteps config's metrics, and the table refuses metrics it cannot represent;
-    - every MONITOR_METRICS scorer (multi-label macro AUROC, R²) equals its torchmetrics class, ties and tags
-      without positives included; every LOSSES entry gives torch's loss and MARBLE's output transform, and
-      metrics not listed are refused;
-    - track merging (class and multi-hot labels), grid expansion, and end-to-end runs on synthetic features for a
-      single-label (GS), a multi-label (MTT) and a regression (EMO) config.
+    - every MONITOR_METRICS entry equals its metric class as MARBLE logs it (per segment batch by batch, or per
+      song; chord accuracy per batch), ties and tags without positives included; every LOSSES entry gives MARBLE's
+      loss (several weighted losses for beat tracking) and output transform; unsupported settings are refused;
+    - validation and test scores of clip-level and frame-level tasks (chords, beat tracking with madmom's DBN)
+      equal MARBLE's probe computation;
+    - the per-frame cache (bf16 on disk, labels cropped, frame sums), track merging, grid expansion with probe
+      chunks, and end-to-end runs on synthetic features for GS, MTT, EMO and Chords1217.
 Run with pytest, or without it from the MARBLE root: PYTHONPATH=. python tests/test_grid_search.py
 """
+import copy
 import inspect
 import json
 import math
@@ -21,51 +24,63 @@ import subprocess
 import sys
 import tempfile
 import types
+from functools import partial
 from pathlib import Path
-from unittest import mock
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 import yaml
 from lightning.pytorch.callbacks import EarlyStopping
 
-from marble.grid_search.utils import get_all_probe_settings, group_batchable_settings, load_yaml, merge_cfg
 from marble.core.base_task import BaseTask
 from marble.core.utils import get_obj_from_str, instantiate_from_config
-from marble.grid_search.run import evaluate_all_probes, per_probe_loss
+from marble.grid_search.extract import extract_split, load_split
+from marble.grid_search.run import normalize_data, per_probe_loss, score_test_split, validation_scores, zscore_stats
 from marble.grid_search.scoring import (LOSSES, MONITOR_METRICS, VALIDATE_PER_SONG, TrackMerger, average_ranks,
-                                        macro_auroc, metric_score, monitor_scorer)
-from marble.grid_search.stacked import (StackedAdam, StackedEarlyStop, StackedPlateau, StackedProbes, dropout, predict,
-                                        train_stack)
-from marble.modules.decoders import MLPDecoder
+                                        identity, macro_auroc, metric_score, monitor_factory)
+from marble.grid_search.stacked import (ProbeGroup, StackedAdam, StackedEarlyStop, StackedPlateau, StackedProbes,
+                                        dropout, train_stacks)
+from marble.grid_search.utils import get_all_probe_settings, group_batchable_settings, load_yaml, merge_cfg
+from marble.modules.decoders import MLPDecoder, MLPDecoderKeepTime
 from marble.modules.transforms import LayerSelector, LayerWeightedSum, TimeAvgPool
+from marble.tasks.GTZANBeatTracking.madmom.beats import DBNBeatTrackingProcessor
+from marble.utils.utils import times_to_mask
 
 ROOT = Path(__file__).resolve().parents[1]
 GS_CONFIG = ROOT / "configs/probe.MERT-v1-95M.GS.yaml"
 GTZAN_CONFIG = ROOT / "configs/probe.MERT-v1-95M.GTZANGenre.yaml"      # accuracy
 MTT_CONFIG = ROOT / "configs/probe.MERT-v1-95M.MTT.yaml"              # multi-label: BCE, macro AUROC
 EMO_CONFIG = ROOT / "configs/probe.MERT-v1-95M.EMO.yaml"              # regression: MSE, R²
+CHORD_CONFIG = ROOT / "configs/probe.MERT-v1-95M.Chords1217.yaml"     # per frame: chord CE, chord accuracy
+BEAT_CONFIG = ROOT / "configs/probe.MERT-v1-95M.GTZANBeatTracking.yaml"   # per frame: 3 weighted losses, DBN
 GRID = ROOT / "configs/grid_search/jukemir.yaml"
+FRAME_GRID = ROOT / "configs/grid_search/jukemir_frame.yaml"
 
 
-def _marble_probe(layer: int, num_layers: int, in_dim: int, hidden: list, out_dim: int) -> torch.nn.ModuleList:
+def _marble_probe(layer: int, num_layers: int, in_dim: int, hidden: list, out_dim: int,
+                  per_frame: bool = False) -> torch.nn.ModuleList:
     """MARBLE's own probe head for one setting (dropout 0, so its training is deterministic)."""
     head = LayerWeightedSum(num_layers) if layer < 0 else LayerSelector([layer])
-    decoder = MLPDecoder(in_dim=in_dim, out_dim=out_dim, hidden_layers=hidden,
-                         activation_fn={"class_path": "torch.nn.ReLU"}, dropout=0.0)
-    return torch.nn.ModuleList([head, TimeAvgPool(), decoder])
+    decoder = (MLPDecoderKeepTime if per_frame else MLPDecoder)(
+        in_dim=in_dim, out_dim=out_dim, hidden_layers=hidden, activation_fn={"class_path": "torch.nn.ReLU"}, dropout=0.0)
+    return torch.nn.ModuleList([head, torch.nn.Identity() if per_frame else TimeAvgPool(), decoder])
 
 
 def _marble_forward(probe: torch.nn.ModuleList, x: torch.Tensor) -> torch.Tensor:
-    """x: [B, L, H] time-averaged features -> logits, through MARBLE's modules (each layer as a [B, 1, H] state)."""
-    hidden_states = tuple(x[:, l:l + 1, :] for l in range(x.shape[1]))
+    """
+    x: [B, L, H] time-averaged features (each layer as a [B, 1, H] state) or [B, L, T, H] frames -> logits [B, C]
+    or [B, T, C], through MARBLE's modules.
+    """
+    x = x[:, :, None] if x.dim() == 3 else x
+    hidden_states = tuple(x[:, l] for l in range(x.shape[1]))
     return probe[2](probe[1](probe[0](hidden_states)))
 
 
 def _marble_copy(model: StackedProbes, p: int, layer: torch.Tensor, num_layers: int, in_dim: int, hidden: list,
-                 out_dim: int) -> torch.nn.ModuleList:
+                 out_dim: int, per_frame: bool = False) -> torch.nn.ModuleList:
     """MARBLE's modules for probe p of a stack, holding the stack's current weights of that probe."""
-    probe = _marble_probe(int(layer[p]), num_layers, in_dim, hidden, out_dim)
+    probe = _marble_probe(int(layer[p]), num_layers, in_dim, hidden, out_dim, per_frame)
     linears = [m for m in probe[2].net if isinstance(m, torch.nn.Linear)]
     with torch.no_grad():
         for lin, w, b in zip(linears, model.weights, model.biases):
@@ -77,12 +92,23 @@ def _marble_copy(model: StackedProbes, p: int, layer: torch.Tensor, num_layers: 
     return probe
 
 
-def _check_stack_matches_marble(hidden: list) -> None:
+def _frame_stats(feats: torch.Tensor) -> dict:
+    """The frame sums extract.py stores for a per-frame split [N, L, T, H]."""
+    return {"frame_sum": feats.double().sum(dim=(0, 2)), "frame_sq_sum": feats.double().square().sum(dim=(0, 2))}
+
+
+def _check_stack_matches_marble(hidden: list, per_frame: bool) -> None:
     torch.manual_seed(0)
-    n, num_layers, in_dim, out_dim, batch, steps = 40, 4, 6, 5, 8, 25
-    feats = torch.randn(n, num_layers, in_dim)
-    x = torch.stack([feats, (feats - feats.mean(0)) / feats.std(0, unbiased=False)])
-    y = torch.randint(out_dim, (n,))
+    n, num_layers, in_dim, out_dim, batch, steps, frames = 40, 4, 6, 5, 8, 25, 3
+    feats = torch.randn((n, num_layers, frames, in_dim) if per_frame else (n, num_layers, in_dim))
+    y = torch.randint(out_dim, (n, frames) if per_frame else (n,))
+    if per_frame:
+        y[torch.rand(y.shape) < 0.3] = -1                                  # chord frames MARBLE ignores
+    split = {"feats": feats, **(_frame_stats(feats) if per_frame else {})}
+    mean, std = (s.double() for s in zscore_stats(split, per_frame, "cpu"))
+    zscored = (feats - mean[:, None]) / std[:, None] if per_frame else (feats - mean) / std
+    (loss_cfg,) = load_yaml(CHORD_CONFIG if per_frame else GS_CONFIG)["model"]["init_args"]["losses"]
+    loss_fn, marble_loss = per_probe_loss([loss_cfg], [1.0]), instantiate_from_config(loss_cfg)
     layer = torch.tensor([0, 3, -1, -1])
     standardize = torch.tensor([False, True, False, True])
     lr = torch.tensor([1e-2, 1e-3, 3e-3, 1e-2], dtype=torch.float64)
@@ -91,37 +117,37 @@ def _check_stack_matches_marble(hidden: list) -> None:
                           torch.nn.ReLU())
     opt = StackedAdam(model, lr.clone(), wd)
 
-    probes = [_marble_copy(model, p, layer, num_layers, in_dim, hidden, out_dim) for p in range(4)]
+    probes = [_marble_copy(model, p, layer, num_layers, in_dim, hidden, out_dim, per_frame) for p in range(4)]
     optims = [torch.optim.Adam(probes[p].parameters(), lr=float(lr[p]), weight_decay=float(wd[p])) for p in range(4)]
 
     gen = torch.Generator().manual_seed(1)
     active = torch.ones(4, dtype=torch.bool)
     for _ in range(steps):
-        idx = torch.randint(n, (4, batch), generator=gen)
+        idx = torch.randint(n, (batch,), generator=gen)                    # every probe on the same segments
         model.train()
-        logits = model(x, idx)
-        loss = F.cross_entropy(logits.reshape(-1, out_dim), y[idx].reshape(-1), reduction="none").view(4, -1).mean(1)
+        x, rows_y = normalize_data(feats[idx], y[idx], mean, std)
+        loss = loss_fn(model(x), rows_y)
         model.zero_grad(set_to_none=True)
         loss.sum().backward()
         opt.step(active)
         for p in range(4):
-            out = _marble_forward(probes[p], x[int(standardize[p]), idx[p]])
+            out = _marble_forward(probes[p], (zscored if standardize[p] else feats)[idx])
             optims[p].zero_grad()
-            F.cross_entropy(out, y[idx[p]]).backward()
+            marble_loss(out, y[idx]).backward()
             optims[p].step()
 
     model.eval()
-    stacked = predict(model, x)
-    for p in range(4):
-        with torch.no_grad():
-            separate = _marble_forward(probes[p], x[int(standardize[p])])
-        assert torch.allclose(stacked[p], separate, atol=1e-10), (hidden, p, (stacked[p] - separate).abs().max())
+    with torch.no_grad():
+        stacked = model(normalize_data(feats, y, mean, std)[0])                    # [P, rows, C]
+        for p in range(4):
+            separate = _marble_forward(probes[p], zscored if standardize[p] else feats).reshape(-1, out_dim)
+            assert torch.allclose(stacked[p], separate, atol=1e-10), (hidden, per_frame, p)
 
     # An inactive probe keeps its parameters.
     before = [w.detach().clone() for w in model.weights]
     model.train()
-    idx = torch.randint(n, (4, batch), generator=gen)
-    loss = F.cross_entropy(model(x, idx).reshape(-1, out_dim), y[idx].reshape(-1))
+    x, rows_y = normalize_data(feats[:batch], y[:batch], mean, std)
+    loss = loss_fn(model(x), rows_y).sum()
     model.zero_grad(set_to_none=True)
     loss.backward()
     opt.step(torch.tensor([False, True, True, True]))
@@ -133,17 +159,19 @@ def test_stack_matches_marble_modules() -> None:
     default = torch.get_default_dtype()
     torch.set_default_dtype(torch.float64)                    # exact comparison
     try:
-        _check_stack_matches_marble(hidden=[])                # linear probe
-        _check_stack_matches_marble(hidden=[7])               # MLP probe
+        for per_frame in (False, True):
+            _check_stack_matches_marble(hidden=[], per_frame=per_frame)       # linear probe
+            _check_stack_matches_marble(hidden=[7], per_frame=per_frame)      # MLP probe
     finally:
         torch.set_default_dtype(default)
 
 
-def _check_train_stack_matches_serial(hidden: list, multilabel: bool = False) -> float:
+def _check_train_stacks_match_serial(hidden: list, multilabel: bool = False) -> float:
     """
-    Train 6 probes with train_stack, and the same 6 one at a time (MARBLE's modules, torch Adam and
-    ReduceLROnPlateau, Lightning EarlyStopping) on the same shuffles; compare every result train_stack returns.
-    float32, as in real runs: values agree up to rounding, decisions (epochs, stopping, best epoch) exactly.
+    Train 6 probes with train_stacks, as two stacks of batch size 12 and 4 sharing every epoch's shuffle, and the
+    same 6 one at a time (MARBLE's modules, torch Adam and ReduceLROnPlateau, Lightning EarlyStopping) on the same
+    shuffles; compare every result train_stacks returns. float32, as in real runs: values agree up to rounding,
+    decisions (epochs, stopping, best epoch) exactly.
     Input:
         hidden: MLP hidden layers ([] = linear probe)
         multilabel: False = classes with cross-entropy (GS config's loss), True = multi-hot tags with BCE (MTT's)
@@ -151,8 +179,8 @@ def _check_train_stack_matches_serial(hidden: list, multilabel: bool = False) ->
         the largest difference between the two, over all compared values
     """
     torch.manual_seed(0)
-    num_layers, in_dim, out_dim, batch, max_epochs, tol = 4, 6, 5, 10, 15, 1e-4
-    n_train, n_val, n_test = 48, 30, 20                            # 48 = 4 batches of 10 + a short batch of 8
+    num_layers, in_dim, out_dim, max_epochs, tol = 4, 6, 5, 15, 1e-4
+    n_train, n_val, n_test = 46, 30, 20                    # batches of 12: 3 + a short one of 10; of 4: 11 + 2
     feats = torch.randn(n_train + n_val + n_test, num_layers, in_dim)
     scores = feats[:, 1] @ torch.randn(in_dim, out_dim)                       # learnable from layer 1 ...
     if multilabel:
@@ -163,50 +191,53 @@ def _check_train_stack_matches_serial(hidden: list, multilabel: bool = False) ->
         labels = scores.argmax(-1)
         noisy = torch.rand(len(labels)) < 0.2
         labels[noisy] = torch.randint(out_dim, (int(noisy.sum()),))           # ... with 20% label noise
-    mean, std = feats[:n_train].mean(0), feats[:n_train].std(0, unbiased=False)
-    x_all = torch.stack([feats, (feats - mean) / std])                         # [2, N, L, H]: raw, z-scored
+    mean, std = zscore_stats({"feats": feats[:n_train]}, False, "cpu")
+    x_all, _ = normalize_data(feats, labels, mean, std)                              # [2, N, L, H]: raw, z-scored
     x, x_val, x_test = x_all[:, :n_train], x_all[:, n_train:n_train + n_val], x_all[:, n_train + n_val:]
     y, y_val = labels[:n_train], labels[n_train:n_train + n_val]
     layer = torch.tensor([0, 1, -1, 3, -1, 1])
     standardize = torch.tensor([False, True, False, True, True, False])
     lr = torch.tensor([3e-2, 1e-2, 3e-2, 3e-3, 1e-2, 1e-1], dtype=torch.float64)
     wd = torch.tensor([0.0, 1e-3, 1e-2, 0.0, 1e-4, 1e-3], dtype=torch.float64)
-    n_probes = len(layer)
     plateau_kwargs = dict(factor=0.5, patience=1, threshold=1e-4, threshold_mode="rel", cooldown=0, min_lr=0.0,
                           eps=1e-8)
     es_patience = 3
+    members = {12: [0, 1, 2], 4: [3, 4, 5]}                                   # batch size -> probes of its stack
 
-    model = StackedProbes(layer, standardize, torch.zeros(n_probes), num_layers, in_dim, tuple(hidden), out_dim,
-                          torch.nn.ReLU())
-    serial = [_marble_copy(model, p, layer, num_layers, in_dim, hidden, out_dim) for p in range(n_probes)]
-    opt = StackedAdam(model, lr.clone(), wd)
-    plateau = StackedPlateau(opt, **plateau_kwargs)
-    stop = StackedEarlyStop(n_probes, patience=es_patience, min_delta=0.0, device=torch.device("cpu"))
+    stacks, serial = [], {}
+    for size, idx in members.items():
+        model = StackedProbes(layer[idx], standardize[idx], torch.zeros(len(idx)), num_layers, in_dim, tuple(hidden),
+                              out_dim, torch.nn.ReLU())
+        opt = StackedAdam(model, lr[idx].clone(), wd[idx])
+        stacks.append(ProbeGroup(model, opt, StackedPlateau(opt, **plateau_kwargs),
+                                 StackedEarlyStop(len(idx), patience=es_patience, min_delta=0.0,
+                                                  device=torch.device("cpu")),
+                                 size))
+        serial.update({p: _marble_copy(model, j, layer[idx], num_layers, in_dim, hidden, out_dim)
+                       for j, p in enumerate(idx)})
 
     (loss_cfg,) = load_yaml(MTT_CONFIG if multilabel else GS_CONFIG)["model"]["init_args"]["losses"]
-    loss_fn = per_probe_loss(loss_cfg, LOSSES[loss_cfg["class_path"]]["float_targets"])
+    loss_fn = per_probe_loss([loss_cfg], [1.0])
+    marble_loss = instantiate_from_config(loss_cfg)
+    serial_loss = lambda logits, target: marble_loss(logits, target.to(logits.dtype) if multilabel else target)
 
-    def serial_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """The same loss on one probe, as MARBLE computes it."""
-        if multilabel:
-            return F.binary_cross_entropy_with_logits(logits, target.to(logits.dtype))
-        return F.cross_entropy(logits, target)
+    def evaluate(models: list) -> list:
+        for m in models:
+            m.eval()
+        with torch.no_grad():
+            return [-loss_fn(m(x_val), y_val).double() for m in models]
 
-    def evaluate(m: StackedProbes) -> tuple:
-        val = -loss_fn(predict(m, x_val), y_val.expand(n_probes, *y_val.shape))
-        return val.double(), predict(m, x_test)
+    orders = []
+    def epoch_batches(size: int):
+        order = torch.randperm(n_train)
+        orders.append(order)
+        return ((feats[:n_train][i], y[i]) for i in order.split(size))
 
-    orders, real_rand = [], torch.rand
-    def recording_rand(*args, **kwargs):                       # train_stack's only random draw: each epoch's shuffle
-        out = real_rand(*args, **kwargs)
-        orders.append(out.argsort(dim=1))
-        return out
-    with mock.patch.object(torch, "rand", recording_rand):
-        stacked = train_stack(model, opt, plateau, stop, x, y, loss_fn, evaluate, batch_size=batch,
-                              max_epochs=max_epochs)
+    records = train_stacks(stacks, epoch_batches, partial(normalize_data, mean=mean, std=std), loss_fn, evaluate,
+                           max_epochs)
 
-    def train_serial(p: int) -> dict:
-        """Probe p alone, on the shuffles train_stack drew for it."""
+    def train_serial(p: int, size: int) -> dict:
+        """Probe p alone, on the shuffles train_stacks drew."""
         probe, s = serial[p], int(standardize[p])
         opt_p = torch.optim.Adam(probe.parameters(), lr=float(lr[p]), weight_decay=float(wd[p]))
         sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt_p, mode="max", **plateau_kwargs)
@@ -214,8 +245,7 @@ def _check_train_stack_matches_serial(hidden: list, multilabel: bool = False) ->
         out = {"val_curve": [], "best_val": -math.inf, "stopped": False}
         for epoch, order in enumerate(orders):
             probe.train()
-            for start in range(0, n_train, batch):
-                idx = order[p, start:start + batch]
+            for idx in order.split(size):
                 loss = serial_loss(_marble_forward(probe, x[s, idx]), y[idx])
                 opt_p.zero_grad()
                 loss.backward()
@@ -234,30 +264,40 @@ def _check_train_stack_matches_serial(hidden: list, multilabel: bool = False) ->
         out.update(epochs=epoch + 1, last_val=float(val), last_test_logits=test)
         return out
 
-    max_diff = 0.0
-    for p in range(n_probes):
-        ref = train_serial(p)
-        n_ep = ref["epochs"]
-        assert (int(stacked["epochs"][p]), bool(stacked["stopped"][p]), int(stacked["best_epoch"][p])) == \
-            (n_ep, ref["stopped"], ref["best_epoch"]), (hidden, multilabel, p)
-        assert stacked["val_curve"][p, n_ep:].isnan().all(), (hidden, multilabel, p)
-        pairs = [(stacked["val_curve"][p, :n_ep], torch.tensor(ref["val_curve"], dtype=torch.float64)),
-                 (stacked["best_val"][p], torch.tensor(ref["best_val"], dtype=torch.float64)),
-                 (stacked["last_val"][p], torch.tensor(ref["last_val"], dtype=torch.float64)),
-                 (stacked["best_test_logits"][p], ref["best_test_logits"]),
-                 (stacked["last_test_logits"][p], ref["last_test_logits"])]
-        diff = max(float((a - b).abs().max()) for a, b in pairs)
-        assert diff < tol, (hidden, multilabel, p, diff)
-        max_diff = max(max_diff, diff)
+    max_diff, stopped = 0.0, []
+    for stack, record, (size, idx) in zip(stacks, records, members.items()):
+        test_logits = {}
+        for weights in ("best_params", "last_params"):                # the stack's probes at those weights
+            model = copy.deepcopy(stack.model).eval()
+            for name, param in model.named_parameters():
+                param.data.copy_(record[weights][name])
+            with torch.no_grad():
+                test_logits[weights] = model(x_test)
+        stopped.append(record["stopped"])
+        for j, p in enumerate(idx):
+            ref = train_serial(p, size)
+            n_ep = ref["epochs"]
+            assert (int(record["epochs"][j]), bool(record["stopped"][j]), int(record["best_epoch"][j])) == \
+                (n_ep, ref["stopped"], ref["best_epoch"]), (hidden, multilabel, p)
+            assert record["val_curve"][j, n_ep:].isnan().all(), (hidden, multilabel, p)
+            pairs = [(record["val_curve"][j, :n_ep], torch.tensor(ref["val_curve"], dtype=torch.float64)),
+                     (record["best_val"][j], torch.tensor(ref["best_val"], dtype=torch.float64)),
+                     (record["last_val"][j], torch.tensor(ref["last_val"], dtype=torch.float64)),
+                     (test_logits["best_params"][j], ref["best_test_logits"]),
+                     (test_logits["last_params"][j], ref["last_test_logits"])]
+            diff = max(float((a - b).abs().max()) for a, b in pairs)
+            assert diff < tol, (hidden, multilabel, p, diff)
+            max_diff = max(max_diff, diff)
     # The test exercised both ways a probe ends, so "best" and "last" differ for some probes
-    assert stacked["stopped"].any() and not stacked["stopped"].all(), stacked["stopped"]
+    stopped = torch.cat(stopped)
+    assert stopped.any() and not stopped.all(), stopped
     return max_diff
 
 
-def test_train_stack_matches_serial() -> None:
+def test_train_stacks_match_serial() -> None:
     for hidden, multilabel in (([], False), ([7], False), ([], True), ([7], True)):    # linear and MLP probes
-        diff = _check_train_stack_matches_serial(hidden, multilabel)
-        print(f"train_stack vs serial, hidden {hidden}, multilabel {multilabel}: max difference {diff:.1e}")
+        diff = _check_train_stacks_match_serial(hidden, multilabel)
+        print(f"train_stacks vs serial, hidden {hidden}, multilabel {multilabel}: max difference {diff:.1e}")
 
 
 def test_dropout_rate_and_scale() -> None:
@@ -360,46 +400,42 @@ def _r2_case(n_probes: int, gen: torch.Generator) -> tuple[torch.Tensor, torch.T
     return y + noise * torch.randn(n_probes, 200, 2, generator=gen), y
 
 
-# Every MONITOR_METRICS entry, tested on the MARBLE config that monitors it: (config, metric name, test data)
+# Every clip-level MONITOR_METRICS entry, tested on the MARBLE config that monitors it: (config, metric, test data)
 MONITOR_CASES = {"torchmetrics.Accuracy": (GTZAN_CONFIG, "acc", lambda p, g: _classes_case(p, g, 10)),
                  "marble.tasks.GS.probe.KeyWeightedScore": (GS_CONFIG, "weighted_score",
                                                             lambda p, g: _classes_case(p, g, 24)),
                  "torchmetrics.AUROC": (MTT_CONFIG, "auroc", _auroc_case),
                  "torchmetrics.R2Score": (EMO_CONFIG, "r2", _r2_case)}
 
-# Every LOSSES entry, tested on a MARBLE config that uses it:
-#     (config, (P, B, gen) -> (logits, targets), torch's loss on one probe, MARBLE's transform before metrics)
-LOSS_CASES = {
-    "torch.nn.CrossEntropyLoss": (
-        GS_CONFIG, lambda p, b, g: (torch.randn(p, b, 24, generator=g), torch.randint(24, (p, b), generator=g)),
-        F.cross_entropy, lambda z: z),
-    "torch.nn.BCEWithLogitsLoss": (
-        MTT_CONFIG,
-        lambda p, b, g: (torch.randn(p, b, 50, generator=g), (torch.rand(p, b, 50, generator=g) < 0.3).int()),
-        lambda logits, y: F.binary_cross_entropy_with_logits(logits, y.float()), torch.sigmoid),
-    "torch.nn.MSELoss": (
-        EMO_CONFIG, lambda p, b, g: (torch.randn(p, b, 2, generator=g), torch.randn(p, b, 2, generator=g)),
-        F.mse_loss, lambda z: z),
-}
-
 
 def test_monitor_scorers_match_torchmetrics() -> None:
-    assert set(MONITOR_CASES) == set(MONITOR_METRICS), "every MONITOR_METRICS entry needs a test case"
+    assert set(MONITOR_CASES) == {k for k, e in MONITOR_METRICS.items() if "scorer" in e}, \
+        "every clip-level MONITOR_METRICS entry needs a test case"
     assert torch.equal(average_ranks(torch.tensor([0.3, 0.1, 0.3])), torch.tensor([2.5, 1.0, 2.5]))
     gen = torch.Generator().manual_seed(1)
-    n_probes = 5
+    n_probes, batch = 5, 48                                          # 200 segments: 4 batches of 48 and one of 8
     for path, (config, name, make_case) in MONITOR_CASES.items():
-        task_cfg = load_yaml(config)
-        metric_cfg = task_cfg["model"]["init_args"]["metrics"]["val"][name]
+        metric_cfg = load_yaml(config)["model"]["init_args"]["metrics"]["val"][name]
         assert metric_cfg["class_path"] == path
         preds, labels = make_case(n_probes, gen)
-        score = monitor_scorer(metric_cfg)(preds, labels)
+        merger = TrackMerger(range(len(labels)), labels)            # a key per segment
+
+        def monitored(batch_size: int | None) -> torch.Tensor:
+            monitor = monitor_factory(metric_cfg, identity, merger, batch_size)()
+            for chunk in preds.split(64, dim=1):                     # our validation batches
+                monitor.update(chunk, None)
+            return monitor.compute()
+
+        whole, batched = monitored(None), monitored(batch)
         for p in range(n_probes):                                   # each probe against the metric class alone
             expected = metric_score(metric_cfg, preds[p], labels)
-            assert math.isclose(float(score[p]), expected, rel_tol=1e-5, abs_tol=1e-6), (path, p, score[p], expected)
+            assert math.isclose(float(whole[p]), expected, rel_tol=1e-5, abs_tol=1e-6), (path, p, whole[p], expected)
+            expected = sum(metric_score(metric_cfg, preds[p, s:s + batch], labels[s:s + batch])
+                           * len(labels[s:s + batch]) for s in range(0, len(labels), batch)) / len(labels)
+            assert math.isclose(float(batched[p]), expected, rel_tol=1e-5, abs_tol=1e-6), (path, p)
         diverged = preds.clone()
         diverged[2, 0, 0] = math.nan
-        score = monitor_scorer(metric_cfg)(diverged, labels)
+        score = MONITOR_METRICS[path]["scorer"](diverged, labels)
         assert score[2].isnan() and not score[[0, 1, 3, 4]].isnan().any(), path
     preds, labels = _auroc_case(n_probes, gen)                      # several probe chunks give the same scores
     assert torch.equal(macro_auroc(preds, labels, chunk=2), macro_auroc(preds, labels))
@@ -412,71 +448,205 @@ def test_monitor_scorers_match_torchmetrics() -> None:
     auroc_partial = {**auroc, "init_args": {**auroc["init_args"], "max_fpr": 0.5}}
     for cfg, error in ((val_metrics["f1"], KeyError), (auroc_micro, ValueError), (auroc_partial, ValueError)):
         try:
-            monitor_scorer(cfg)
+            monitor_factory(cfg, identity, None, None)
         except error:
             continue
         raise AssertionError(f"{cfg} must be refused with {error.__name__}")
 
 
-def test_losses_match_torch() -> None:
-    assert set(LOSS_CASES) == set(LOSSES), "every LOSSES entry needs a test case"
-    gen = torch.Generator().manual_seed(2)
-    n_probes, b = 3, 5
-    for path, (config, make_case, torch_loss, transform) in LOSS_CASES.items():
-        task_cfg = load_yaml(config)
-        assert [cfg["class_path"] for cfg in task_cfg["model"]["init_args"]["losses"]] == [path]
-        logits, y = make_case(n_probes, b, gen)
-        (loss_cfg,) = task_cfg["model"]["init_args"]["losses"]
-        ours = per_probe_loss(loss_cfg, LOSSES[path]["float_targets"])(logits, y)
-        expected = torch.stack([torch_loss(logits[p], y[p]) for p in range(n_probes)])
-        assert torch.allclose(ours, expected, atol=1e-6), (path, ours, expected)
-        assert torch.equal(LOSSES[path]["transform"](logits), transform(logits)), path
-
-
-def test_evaluate_all_probes_matches_marble_metrics() -> None:
+def test_chord_monitor_matches_marble() -> None:
     """
-    The per-epoch validation score of every probe equals what MARBLE's probe computes for it: the config's
-    monitored metric class per validation segment, or per song (each song's segment logits averaged) for tasks in
-    VALIDATE_PER_SONG, after the sigmoid for multi-label tasks. Test logits are averaged per song for every task.
+    Chord accuracy as MARBLE logs it: ChordAccuracy's value on each validation batch of the config's batch size,
+    averaged over batches weighted by batch size; a batch without valid frames counts 0.
+    """
+    assert {k for k, e in MONITOR_METRICS.items() if "monitor" in e} == {"marble.tasks.Chords1217.probe.ChordAccuracy"}
+    task_cfg = load_yaml(CHORD_CONFIG)
+    metric_cfg = task_cfg["model"]["init_args"]["metrics"]["val"]["acc"]
+    batch = task_cfg["data"]["init_args"]["batch_size"]
+    gen = torch.Generator().manual_seed(5)
+    n_probes, segments, frames, classes = 4, 20, 6, 25
+    labels = torch.randint(classes, (segments, frames), generator=gen)
+    labels[torch.rand(labels.shape, generator=gen) < 0.3] = -1
+    labels[16:] = -1                                                 # MARBLE's last batch: no valid frame
+    logits = torch.randn(n_probes, segments, frames, classes, generator=gen)
+    logits[1] += 10 * F.one_hot(labels.clamp(min=0), classes)
+    monitor = monitor_factory(metric_cfg, identity, None, batch)()
+    for start, stop in ((0, 16), (16, segments)):                    # our validation batches
+        monitor.update(logits[:, start:stop].flatten(1, 2), labels[start:stop])
+    score = monitor.compute()
+    for p in range(n_probes):
+        metric = instantiate_from_config(metric_cfg)
+        expected = sum(float(metric(logits[p, s:s + batch], labels[s:s + batch])) * len(labels[s:s + batch])
+                       for s in range(0, segments, batch)) / segments
+        assert math.isclose(float(score[p]), expected, rel_tol=1e-6), (p, score[p], expected)   # MARBLE: float32
+
+
+def _loss_case(config: Path, n_probes: int, gen: torch.Generator) -> tuple:
+    """Logits [P, R, C] and labels [R, ...] for a config's losses: R segments, or 4 segments x 6 frames."""
+    r = 24
+    return {GS_CONFIG: lambda: (torch.randn(n_probes, r, 24, generator=gen), torch.randint(24, (r,), generator=gen)),
+            MTT_CONFIG: lambda: (torch.randn(n_probes, r, 50, generator=gen),
+                                 (torch.rand(r, 50, generator=gen) < 0.3).int()),
+            EMO_CONFIG: lambda: (torch.randn(n_probes, r, 2, generator=gen), torch.randn(r, 2, generator=gen)),
+            CHORD_CONFIG: lambda: (torch.randn(n_probes, r, 25, generator=gen),
+                                   torch.randint(-1, 25, (r,), generator=gen)),             # -1: ignored frames
+            BEAT_CONFIG: lambda: (torch.randn(n_probes, r, 3, generator=gen),
+                                  torch.randint(3, (r, 2), generator=gen) / 2),             # widened: 0, 0.5, 1
+            }[config]()
+
+
+def _marble_loss(task_args: dict, logits: torch.Tensor, labels: torch.Tensor, frames: int) -> torch.Tensor:
+    """One probe's loss as MARBLE's probe computes it, on [B, C] / [B, T, C] logits (frame-level: B x frames rows)."""
+    fns = [instantiate_from_config(cfg) for cfg in task_args["losses"]]
+    weights = task_args.get("loss_weights", [1.0] * len(fns))
+    if len(fns) > 1:                                                 # beat tracking: head k on label k
+        return sum(w * fn(logits[:, k].view(-1, frames), labels[:, k].view(-1, frames))
+                   for k, (fn, w) in enumerate(zip(fns, weights)) if w)
+    path = task_args["losses"][0]["class_path"]
+    if path.startswith("marble."):                                   # frame-level: [B, T, C], [B, T]
+        return fns[0](logits.view(-1, frames, logits.shape[-1]), labels.view(-1, frames))
+    return fns[0](logits, labels.to(logits.dtype) if LOSSES[path]["float_targets"] else labels)
+
+
+TRANSFORMS = {"torch.nn.CrossEntropyLoss": identity, "torch.nn.BCEWithLogitsLoss": torch.sigmoid,
+              "torch.nn.MSELoss": identity, "marble.tasks.Chords1217.probe.ChordCrossEntropyLoss": identity,
+              "marble.tasks.GTZANBeatTracking.probe.CustomBCEWithLogitsLoss": torch.sigmoid}
+
+
+def test_losses_match_marble() -> None:
+    configs = (GS_CONFIG, MTT_CONFIG, EMO_CONFIG, CHORD_CONFIG, BEAT_CONFIG)
+    covered = {cfg["class_path"] for c in configs for cfg, w in zip(
+        load_yaml(c)["model"]["init_args"]["losses"], load_yaml(c)["model"]["init_args"].get("loss_weights", [1, 1, 1]))
+        if w}
+    assert covered == set(LOSSES) == set(TRANSFORMS), "every LOSSES entry needs a test case"
+    gen = torch.Generator().manual_seed(2)
+    n_probes, frames = 3, 6
+    for config in configs:
+        task_args = load_yaml(config)["model"]["init_args"]
+        logits, labels = _loss_case(config, n_probes, gen)
+        cases = [labels] + ([torch.full_like(labels, -1)] if config == CHORD_CONFIG else [])    # no valid frame: 0
+        for y in cases:
+            ours = per_probe_loss(task_args["losses"], task_args.get("loss_weights", [1.0]))(logits, y)
+            expected = torch.stack([_marble_loss(task_args, logits[p], y, frames) for p in range(n_probes)])
+            assert torch.allclose(ours, expected, atol=1e-6), (config.name, ours, expected)
+    for path, transform in TRANSFORMS.items():
+        assert torch.equal(LOSSES[path]["transform"](logits), transform(logits)), path
+    beat = load_yaml(BEAT_CONFIG)["model"]["init_args"]["losses"]
+    weighted = copy.deepcopy(beat)
+    weighted[0]["init_args"]["pos_weight"] = 2.0                      # not what the torch loss computes: refused
+    try:
+        per_probe_loss(weighted, [1.0, 1.0, 0.0])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a pos_weight must be refused")
+
+
+def test_scores_match_marble_clip_level() -> None:
+    """
+    The per-epoch validation score of every probe equals what MARBLE's probe logs for it: the config's monitored
+    metric on each validation batch (config batch size), averaged over batches weighted by size, or once per song
+    (each song's segment logits averaged) for tasks in VALIDATE_PER_SONG, after the sigmoid for multi-label tasks.
+    Test metrics are computed on song logits for every clip-level task.
     """
     gen = torch.Generator().manual_seed(3)
     num_layers, in_dim, tracks, clips = 3, 8, 40, 3
     keys = [f"t{i // clips}" for i in range(tracks * clips)]
     order = torch.randperm(len(keys), generator=gen)                # clips of a track are not adjacent
     keys = [keys[i] for i in order]
-    for config, transform in ((GS_CONFIG, lambda z: z), (MTT_CONFIG, torch.sigmoid), (EMO_CONFIG, lambda z: z)):
+    groups = {}
+    for i, key in enumerate(keys):
+        groups.setdefault(key, []).append(i)
+    for config in (GS_CONFIG, MTT_CONFIG, EMO_CONFIG):
         task_cfg = load_yaml(config)
         train_cfg = merge_cfg(load_yaml(GRID), task_cfg)
-        out_dim, metric_cfg = train_cfg["out_dim"], task_cfg["model"]["init_args"]["metrics"]["val"][
-            train_cfg["monitor_metric"]]
+        out_dim = train_cfg["out_dim"]
+        metric_cfg = task_cfg["model"]["init_args"]["metrics"]["val"][train_cfg["monitor_metric"]]
+        batch = task_cfg["data"]["init_args"]["batch_size"]
+        transform = LOSSES[task_cfg["model"]["init_args"]["losses"][0]["class_path"]]["transform"]
         track_labels = {GS_CONFIG: torch.randint(out_dim, (tracks,), generator=gen),
                         MTT_CONFIG: (torch.rand(tracks, out_dim, generator=gen) < 0.2).int(),
                         EMO_CONFIG: torch.randn(tracks, out_dim, generator=gen)}[config]
         labels = track_labels.repeat_interleave(clips, dim=0)[order]
-        x = torch.randn(2, len(keys), num_layers, in_dim, generator=gen)
+        split = {"feats": torch.randn(len(keys), num_layers, in_dim, generator=gen), "labels": labels}
+        mean, std = zscore_stats(split, False, "cpu")
+        normalize = partial(normalize_data, mean=mean, std=std)
         model = StackedProbes(torch.tensor([0, 2, -1]), torch.tensor([False, True, True]), torch.zeros(3), num_layers,
                               in_dim, (16,), out_dim, torch.nn.ReLU()).eval()
         per_song = task_cfg["model"]["class_path"] in VALIDATE_PER_SONG           # GS, EMO: segments; MTT: songs
         val_keys = keys if per_song else range(len(keys))                           # as run.py's main
-        data = {"input": {"val": x, "test": x}, "validation_merger": TrackMerger(val_keys, labels),
-                "test_merger": TrackMerger(keys, labels),
-                "output_transform": LOSSES[task_cfg["model"]["init_args"]["losses"][0]["class_path"]]["transform"],
-                "monitor_scorer": monitor_scorer(metric_cfg)}
-        val, test = evaluate_all_probes(model, data)
-        clip_logits = predict(model, x)
-        groups = {}
-        for i, key in enumerate(keys):
-            groups.setdefault(key, []).append(i)
+        new_monitor = monitor_factory(metric_cfg, transform, TrackMerger(val_keys, labels), None if per_song else batch)
+        (val,) = validation_scores([model], split, 32, normalize, new_monitor)
+        test = score_test_split(model, split, batch, normalize, task_cfg, transform, TrackMerger(keys, labels))
+        with torch.no_grad():
+            clip_logits = model(normalize(split["feats"], labels)[0])
         for p in range(3):                                          # MARBLE's way, one probe at a time
-            merged = torch.stack([clip_logits[p, groups[k]].mean(0) for k in sorted(groups)])
+            merged = transform(torch.stack([clip_logits[p, groups[k]].mean(0) for k in sorted(groups)]))
             merged_labels = torch.stack([labels[groups[k][0]] for k in sorted(groups)])
-            metric = instantiate_from_config(metric_cfg)
             if per_song:
-                metric.update(transform(merged), merged_labels)
+                expected = metric_score(metric_cfg, merged, merged_labels)
             else:
-                metric.update(transform(clip_logits[p]), labels)
-            assert math.isclose(float(val[p]), float(metric.compute()), abs_tol=1e-5), (config.name, p)
-            assert torch.allclose(test[p], merged, atol=1e-6), (config.name, p)
+                preds = transform(clip_logits[p])
+                expected = sum(metric_score(metric_cfg, preds[s:s + batch], labels[s:s + batch])
+                               * len(labels[s:s + batch]) for s in range(0, len(labels), batch)) / len(labels)
+            assert math.isclose(float(val[p]), expected, rel_tol=1e-5, abs_tol=1e-5), (config.name, p)
+            for name, cfg in task_cfg["model"]["init_args"]["metrics"]["test"].items():
+                expected = metric_score(cfg, merged, merged_labels)
+                assert math.isclose(test[p][name], expected, rel_tol=1e-5, abs_tol=1e-6), (config.name, p, name)
+
+
+def test_scores_match_marble_frame_level() -> None:
+    """
+    Frame-level test metrics equal MARBLE's test step: chord accuracy logged on each test batch (BaseTask) and
+    averaged over batches; beat and downbeat F-measure after madmom's DBN, accumulated over the split.
+    """
+    gen = torch.Generator().manual_seed(6)
+    num_layers, in_dim, n_probes = 3, 8, 2
+    layer, standardize = torch.tensor([1, -1]), torch.tensor([False, True])
+
+    task_cfg = load_yaml(CHORD_CONFIG)
+    batch, segments, frames = task_cfg["data"]["init_args"]["batch_size"], 20, 6
+    feats = torch.randn(segments, num_layers, frames, in_dim, generator=gen)
+    labels = torch.randint(-1, 25, (segments, frames), generator=gen)
+    split = {"feats": feats, "labels": labels, **_frame_stats(feats)}
+    mean, std = zscore_stats(split, True, "cpu")
+    normalize = partial(normalize_data, mean=mean, std=std)
+    model = StackedProbes(layer, standardize, torch.zeros(n_probes), num_layers, in_dim, (16,), 25,
+                          torch.nn.ReLU()).eval()
+    scores = score_test_split(model, split, batch, normalize, task_cfg, identity, None)
+    with torch.no_grad():
+        logits = model(normalize(feats, labels)[0]).view(n_probes, segments, frames, 25)
+    for p in range(n_probes):
+        metric = instantiate_from_config(task_cfg["model"]["init_args"]["metrics"]["test"]["acc"])
+        expected = sum(float(metric(logits[p, s:s + batch], labels[s:s + batch])) * len(labels[s:s + batch])
+                       for s in range(0, segments, batch)) / segments
+        assert scores[p] == {"acc": scores[p]["acc"]} and math.isclose(scores[p]["acc"], expected, rel_tol=1e-9)
+
+    task_cfg = load_yaml(BEAT_CONFIG)
+    task_args, batch, segments = task_cfg["model"]["init_args"], 2, 3
+    fps = task_args["fps"]
+    frames = 4 * fps                                                  # 4-second segments
+    feats = torch.randn(segments, num_layers, frames, in_dim, generator=gen)
+    labels = torch.zeros(segments, frames, 2)
+    labels[:, ::fps // 2, 0] = 1                                      # a beat every half second ...
+    labels[:, ::2 * fps, 1] = 1                                       # ... a downbeat every 4 beats
+    split = {"feats": feats, "labels": labels, **_frame_stats(feats)}
+    mean, std = zscore_stats(split, True, "cpu")
+    normalize = partial(normalize_data, mean=mean, std=std)
+    model = StackedProbes(layer, standardize, torch.zeros(n_probes), num_layers, in_dim, (16,), 3,
+                          torch.nn.ReLU()).eval()
+    scores = score_test_split(model, split, batch, normalize, task_cfg, torch.sigmoid, None)
+    with torch.no_grad():
+        logits = model(normalize(feats, labels)[0]).view(n_probes, segments, frames, 3)
+    dbn = DBNBeatTrackingProcessor(fps=fps)
+    for p in range(n_probes):                                         # MARBLE's test_step, segment by segment
+        for name, head in (("beat_f1", 0), ("downbeat_f1", 1)):
+            metric = instantiate_from_config(task_args["metrics"]["test"][name])
+            for b in range(segments):
+                est = dbn(torch.sigmoid(logits[p, b, :, head]).numpy())
+                metric.update(torch.from_numpy(times_to_mask(est, frames, fps))[None], labels[b:b + 1, :, head])
+            assert math.isclose(scores[p][name], float(metric.compute()), rel_tol=1e-9), (p, name)
+        assert set(scores[p]) == {"beat_f1", "downbeat_f1"}
 
 
 def test_validate_per_song_matches_marble() -> None:
@@ -501,14 +671,21 @@ def test_grid_expansion() -> None:
     settings = get_all_probe_settings(load_yaml(GRID)["grid"], num_layers=25)
     assert len(settings) == 26 * 144
     assert all(s["dropout"] == 0 for s in settings if not s["hidden_layers"])
-    sizes = {k: len(v) for k, v in group_batchable_settings(settings).items()}
-    assert sizes == {((), 64): 468, ((), 256): 468, ((512,), 64): 1404, ((512,), 256): 1404}, sizes
+    assert sorted(len(g) for g in group_batchable_settings(settings)) == [468, 468, 1404, 1404]
+    frame_grid = load_yaml(FRAME_GRID)
+    settings = get_all_probe_settings(frame_grid["grid"], num_layers=25)
+    per_stack = frame_grid["training"]["probes_per_stack"]
+    groups = group_batchable_settings(settings, per_stack)
+    assert sorted(i for g in groups for i in g) == list(range(len(settings)))
+    assert all(len(g) <= per_stack and len({(settings[i]["hidden_layers"], settings[i]["batch_size"]) for i in g}) == 1
+               for g in groups)
+    assert len(groups) == 2 * math.ceil(468 / per_stack) + 2 * math.ceil(1404 / per_stack)
 
 
 def test_merge_cfg() -> None:
     grid_search_cfg = load_yaml(GRID)
     assert merge_cfg(grid_search_cfg, load_yaml(GS_CONFIG)) == {
-        "seed": 1234, "precision": "bf16", "max_epochs": 100, "activation": "torch.nn.ReLU",
+        "seed": 1234, "precision": "bf16", "max_epochs": 100, "activation": "torch.nn.ReLU", "probes_per_stack": None,
         "optimizer": {"betas": (0.9, 0.999), "eps": 1e-8},
         "early_stopping": {"patience": 20, "min_delta": 0.0},
         "lr_plateau": {"factor": 0.5, "patience": 6, "threshold": 1e-4, "threshold_mode": "rel", "cooldown": 0,
@@ -523,33 +700,91 @@ def test_merge_cfg() -> None:
         raise AssertionError("an unknown training key must be refused")
     for config, monitor in (("probe.MuQ.GTZANGenre.yaml", "val/acc"), ("probe.MERT-v1-95M.MTGTop50.yaml", "val/auroc")):
         assert merge_cfg(grid_search_cfg, load_yaml(ROOT / "configs" / config))["monitor"] == monitor
+    beat = merge_cfg(load_yaml(FRAME_GRID), load_yaml(BEAT_CONFIG))
+    assert (beat["out_dim"], beat["monitor"], beat["probes_per_stack"]) == (3, "val/beat_f1", 128)
 
 
-def _run_end_to_end(tmp_path: Path, config: Path, track_labels: callable) -> None:
+def test_extract_per_frame(tmp_path: Path) -> None:
+    """
+    extract_split keeps every frame in bf16 on disk (read back by load_split), crops labels to the encoder's frames,
+    stores frame sums for z-scoring, stacks beat-tracking dict labels, and refuses a larger frame mismatch;
+    without frames_path it averages every layer over time.
+    """
+    gen = torch.Generator().manual_seed(4)
+    n, num_layers, frames, in_dim = 10, 3, 7, 5
+
+    class Encoder(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> tuple:                  # fake audio [B, T * H] -> L layers [B, T, H]
+            return tuple(x.view(len(x), frames, in_dim) * (l + 1) for l in range(num_layers))
+
+    audio = torch.randn(n, frames * in_dim, generator=gen)
+    beats = (torch.rand(n, frames + 2, generator=gen) < 0.3).float()  # 2 label frames more than the encoder's
+    dataset = [(audio[i], {"beat": beats[i], "downbeat": beats[i] / 2, "tempo": torch.tensor(120.0)}, f"k{i // 2}")
+               for i in range(n)]
+    data = extract_split(Encoder(), dataset, 4, 0, frames_path=tmp_path / "train.npy", device="cpu")
+    torch.save(data, tmp_path / "train.pt")
+    loaded = load_split(str(tmp_path), "train")
+    expected = torch.stack([audio.view(n, frames, in_dim) * (l + 1) for l in range(num_layers)], dim=1).bfloat16()
+    assert torch.equal(loaded["feats"], expected)
+    assert torch.equal(loaded["labels"], torch.stack([beats[:, :frames], beats[:, :frames] / 2], dim=-1))
+    assert loaded["keys"] == [f"k{i // 2}" for i in range(n)]
+    for key, value in _frame_stats(expected).items():
+        assert torch.allclose(loaded[key], value), key
+
+    averaged = extract_split(Encoder(), [(a, y, k) for a, (_, y, k) in zip(audio, dataset)], 4, 0, device="cpu")
+    assert torch.allclose(averaged["feats"], expected.float().mean(dim=2), atol=0.05)   # bf16 vs float32 frames
+    long_labels = [(a, torch.zeros(frames + 6), k) for a, _, k in dataset]
+    try:
+        extract_split(Encoder(), long_labels, 4, 0, frames_path=tmp_path / "long.npy", device="cpu")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a frame mismatch beyond MARBLE's tolerance must be refused")
+
+
+def _write_clip_cache(features: Path, gen: torch.Generator, track_labels: callable) -> None:
+    """Synthetic time-averaged features [N, 3, 8], 4 clips per track, with some signal in the first dims."""
+    for split, tracks in (("train", 12), ("val", 6), ("test", 6)):
+        labels = track_labels(tracks, gen).repeat_interleave(4, dim=0)
+        feats = torch.randn(len(labels), 3, 8, generator=gen)
+        signal = labels.reshape(len(labels), -1).float()[:, :8]
+        feats[:, :, :signal.shape[1]] += signal[:, None]
+        torch.save({"feats": feats, "labels": labels, "keys": [f"{split}{i // 4}" for i in range(len(labels))]},
+                   features / f"{split}.pt")
+
+
+def _write_chord_cache(features: Path, gen: torch.Generator) -> None:
+    """Synthetic per-frame features [N, 3, 10, 8] (bf16 on disk) and chord labels with ignored frames."""
+    for split, segments in (("train", 24), ("val", 12), ("test", 12)):
+        labels = torch.randint(-1, 25, (segments, 10), generator=gen)
+        feats = torch.randn(segments, 3, 10, 8, generator=gen)
+        feats[..., 0] += labels[:, None].float() / 10                 # some signal in the first dim
+        feats = feats.bfloat16()
+        np.save(features / f"{split}.npy", feats.view(torch.int16).numpy())
+        torch.save({"labels": labels, "keys": [f"{split}{i // 2}" for i in range(segments)], **_frame_stats(feats)},
+                   features / f"{split}.pt")
+
+
+def _run_end_to_end(tmp_path: Path, config: Path, write_cache: callable, batch_sizes: list,
+                    probes_per_stack: int | None) -> None:
     """
     Write synthetic cached features for a task, run marble.grid_search.run on them, and check the report.
     Input:
         tmp_path: empty folder
         config: MARBLE probe config of the task
-        track_labels: function (number of tracks, generator) -> [T] or [T, C] labels, one per track
+        write_cache: function (features folder, generator) writing {split}.pt (and .npy for frame-level tasks)
+        batch_sizes, probes_per_stack: grid batch sizes and training probes_per_stack
     """
-    gen = torch.Generator().manual_seed(0)
-    num_layers, in_dim, clips = 3, 8, 4
+    num_layers = 3
     features = tmp_path / "features"
     features.mkdir()
-    for split, tracks in (("train", 12), ("val", 6), ("test", 6)):
-        labels = track_labels(tracks, gen).repeat_interleave(clips, dim=0)
-        feats = torch.randn(len(labels), num_layers, in_dim, generator=gen)
-        signal = labels.reshape(len(labels), -1).float()[:, :in_dim]        # some signal in the first dims
-        feats[:, :, :signal.shape[1]] += signal[:, None]
-        keys = [f"{split}{i // clips}" for i in range(len(labels))]
-        torch.save({"feats": feats, "labels": labels, "keys": keys}, features / f"{split}.pt")
+    write_cache(features, torch.Generator().manual_seed(0))
     (features / "meta.json").write_text("{}")
     cfg = load_yaml(config)
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(cfg))
-    grid = {"layer": ["each", "weighted_sum"], "standardize": [False, True],
-            "hidden_layers": [[], [16]], "batch_size": [16], "lr": [1e-3], "dropout": [0.5], "weight_decay": [0.0]}
-    training = {**load_yaml(GRID)["training"], "max_epochs": 3}
+    grid = {"layer": ["each", "weighted_sum"], "standardize": [False, True], "hidden_layers": [[], [16]],
+            "batch_size": batch_sizes, "lr": [1e-3], "dropout": [0.5], "weight_decay": [0.0]}
+    training = {**load_yaml(GRID)["training"], "max_epochs": 3, "probes_per_stack": probes_per_stack}
     (tmp_path / "grid.yaml").write_text(yaml.safe_dump({"grid": grid, "training": training}))
     out = tmp_path / "results"
     subprocess.run([sys.executable, "-m", "marble.grid_search.run", "-c", str(tmp_path / "config.yaml"),
@@ -557,16 +792,15 @@ def _run_end_to_end(tmp_path: Path, config: Path, track_labels: callable) -> Non
                    cwd=ROOT, check=True)
     report = json.loads((out / "results.json").read_text())
     probes = report["probes"]
-    assert len(probes) == (num_layers + 1) * 2 * 2
+    assert len(probes) == (num_layers + 1) * 2 * 2 * len(batch_sizes)
     assert all("test" not in p for p in probes)
     test_metrics = set(cfg["model"]["init_args"]["metrics"]["test"])
     for protocol in ("best_epoch", "last_epoch"):
         winners = report["winners"][protocol]
         assert set(winners) == {"all", "layer_0", "layer_1", "layer_2", "layer_weighted_sum"}
         assert winners["all"]["val"][protocol] == max(p["val"][protocol] for p in probes)
-        assert all(set(w["test"]) == {"best_epoch", "last_epoch"} for w in winners.values())
-        assert all(set(w["test"][protocol]) == test_metrics for w in winners.values())
-        assert all(math.isfinite(v) for w in winners.values() for v in w["test"][protocol].values())
+        assert all(set(w["test"]) == test_metrics for w in winners.values())
+        assert all(math.isfinite(v) for w in winners.values() for v in w["test"].values())
     curves = torch.load(out / "curves.pt")["val_curve"]
     assert curves.shape == (len(probes), 3)
     for i, p in enumerate(probes):                      # last epoch = the probe's own final epoch, NaN after it
@@ -580,7 +814,9 @@ def test_run_end_to_end(tmp_path: Path) -> None:
              "EMO": (EMO_CONFIG, lambda n, gen: torch.randn(n, 2, generator=gen))}
     for name, (config, track_labels) in cases.items():
         (tmp_path / name).mkdir()
-        _run_end_to_end(tmp_path / name, config, track_labels)
+        _run_end_to_end(tmp_path / name, config, lambda f, g: _write_clip_cache(f, g, track_labels), [16], None)
+    (tmp_path / "Chords1217").mkdir()                    # per frame; 3 probes per stack: 12 stacks of 2-3 probes
+    _run_end_to_end(tmp_path / "Chords1217", CHORD_CONFIG, _write_chord_cache, [4, 8], 3)
 
 
 if __name__ == "__main__":

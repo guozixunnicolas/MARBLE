@@ -62,7 +62,7 @@ def get_all_probe_settings(grid: dict, num_layers: int) -> list[dict]:
 
 
 TRAINING_KEYS = {
-    "seed": None, "precision": None, "max_epochs": None, "activation": None,
+    "seed": None, "precision": None, "max_epochs": None, "activation": None, "probes_per_stack": None,
     "optimizer": {"betas", "eps"},
     "early_stopping": {"patience", "min_delta"},
     "lr_plateau": {"factor", "patience", "threshold", "threshold_mode", "cooldown", "min_lr", "eps"},
@@ -76,10 +76,10 @@ def merge_cfg(grid_search_cfg: dict, task_cfg: dict) -> dict:
         grid_search_cfg: grid file; its `training` section has exactly the keys of TRAINING_KEYS
         task_cfg: MARBLE probe config
     Output:
-        {"seed", "precision", "max_epochs", "activation", "optimizer": {betas, eps},
-         "early_stopping": {patience, min_delta},
+        {"seed", "precision", "max_epochs", "activation", "probes_per_stack": int or None (no limit),
+         "optimizer": {betas, eps}, "early_stopping": {patience, min_delta},
          "lr_plateau": {factor, patience, threshold, threshold_mode, cooldown, min_lr, eps},
-         "out_dim": number of classes, e.g. 24,
+         "out_dim": number of outputs, e.g. 24 classes; with several losses (beat tracking) one output per loss,
          "monitor": e.g. "val/weighted_score", "monitor_metric": e.g. "weighted_score"}
     """
     training = grid_search_cfg["training"]
@@ -97,11 +97,14 @@ def merge_cfg(grid_search_cfg: dict, task_cfg: dict) -> dict:
     if split != "val":
         raise ValueError(f"monitor {monitor} is not a validation metric")
     stop, plateau = training["early_stopping"], training["lr_plateau"]
+    model = task_cfg["model"]["init_args"]
+    per_stack = training["probes_per_stack"]
     return {
         "seed": int(training["seed"]),
         "precision": str(training["precision"]),
         "max_epochs": int(training["max_epochs"]),
         "activation": training["activation"],
+        "probes_per_stack": None if per_stack is None else int(per_stack),
         "optimizer": {"betas": tuple(float(b) for b in training["optimizer"]["betas"]),
                       "eps": float(training["optimizer"]["eps"])},
         "early_stopping": {"patience": int(stop["patience"]), "min_delta": float(stop["min_delta"])},
@@ -109,7 +112,7 @@ def merge_cfg(grid_search_cfg: dict, task_cfg: dict) -> dict:
                        "threshold": float(plateau["threshold"]), "threshold_mode": plateau["threshold_mode"],
                        "cooldown": int(plateau["cooldown"]), "min_lr": float(plateau["min_lr"]),
                        "eps": float(plateau["eps"])},
-        "out_dim": int(task_cfg["model"]["init_args"]["decoders"][0]["init_args"]["out_dim"]),
+        "out_dim": len(model["losses"]) if len(model["losses"]) > 1 else int(model["decoders"][0]["init_args"]["out_dim"]),
         "monitor": monitor,
         "monitor_metric": monitor_metric,
     }
@@ -126,22 +129,27 @@ def load_yaml(path: str) -> dict:
         return yaml.safe_load(f)
 
 
-def group_batchable_settings(settings: list[dict]) -> dict[tuple, list[int]]:
+def group_batchable_settings(settings: list[dict], probes_per_stack: int | None = None) -> list[list[int]]:
     """
     Group the settings whose probes can be trained together as one batch of probes: each training step runs one
     forward and one backward pass for all of them, with batched matrix multiplies (torch.bmm) over the probes.
     That needs the same parameter shapes and the same batches per epoch, i.e. the same hidden layers and the
     same batch size. Everything else may differ within a group, as a per-probe index or number: layer (which
     slice of the features), standardize (raw or z-scored copy), dropout rate, learning rate and weight decay.
+    Groups larger than probes_per_stack are split, to bound GPU memory (frame-level tasks).
     Input:
         settings: list of settings
+        probes_per_stack: largest group, None = no limit
     Output:
-        {(hidden_layers, batch_size): setting indices}
+        list of groups, each a list of setting indices
+    Example:
+        JukeMIR grid, 25 layers: 4 groups (linear / MLP[512] x batch 64 / 256) of 468 or 1404 settings
     """
     groups = {}
     for i, s in enumerate(settings):
         groups.setdefault((s["hidden_layers"], s["batch_size"]), []).append(i)
-    return groups
+    size = probes_per_stack or len(settings)
+    return [idx[start:start + size] for idx in groups.values() for start in range(0, len(idx), size)]
 
 
 def describe(setting: dict) -> str:
