@@ -9,14 +9,17 @@ LOSSES and MONITOR_METRICS, at the end of this file, list what the grid search k
 monitored metric. Supporting a new task type means adding its entries there (and to the tests).
 """
 import math
+from functools import partial
 
 import mir_eval
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torchmetrics.functional.classification import multiclass_accuracy
 from torchmetrics.functional.regression import r2_score
 
 from marble.core.utils import instantiate_from_config
+from marble.grid_search.dbn import batched_dbn
 from marble.tasks.GS.probe import KeyWeightedScore
 from marble.tasks.GTZANBeatTracking.madmom.beats import DBNBeatTrackingProcessor
 from marble.utils.utils import times_to_mask
@@ -236,21 +239,23 @@ class ChordAccuracyMonitor:
     these values over the batches, weighted by batch size.
     """
 
-    def __init__(self, batch_size: int):
+    def __init__(self, metric, name: str, batch_size: int):
         """
         Input:
+            metric: the config's ChordAccuracy (its ignore_index)
+            name: the monitored metric's name (unused)
             batch_size: MARBLE's validation batch size (the config's data batch_size)
         """
-        self.batch_size, self.weighted_sum, self.segments = batch_size, 0, 0
+        self.ignore_index, self.batch_size, self.weighted_sum, self.segments = metric.ignore_index, batch_size, 0, 0
 
     def update(self, logits: torch.Tensor, labels: torch.Tensor) -> None:
         """
         Input:
             logits: [P, B * T, C] of the next B segments, in split order; B a multiple of batch_size (but at the end)
-            labels: [B, T] chord classes, -1 = ignored
+            labels: [B, T] chord classes, ignore_index (-1) = ignored
         """
         correct = logits.argmax(dim=-1).view(len(logits), *labels.shape) == labels         # [P, B, T]
-        valid = labels != -1
+        valid = labels != self.ignore_index
         for start in range(0, len(labels), self.batch_size):                               # MARBLE's batches
             c, v = correct[:, start:start + self.batch_size], valid[start:start + self.batch_size]
             accuracy = (c & v).sum(dim=(1, 2)).double() / v.sum().clamp(min=1)              # 0 without valid frames
@@ -287,6 +292,58 @@ def decode_beats(name: str, logits: torch.Tensor, labels: torch.Tensor, task_arg
     return est, labels[..., head].cpu()
 
 
+class BeatF1Monitor:
+    """
+    MARBLE's validation beat (or downbeat) F-measure for every probe of a stack, as GTZANBeatTracking's
+    validation_step computes it: the head's sigmoid activations of each segment are decoded by madmom's DBN (batched
+    on the GPU, dbn.py) and TimeEventFMeasure matches the beats to the reference beats within its tolerance; the
+    matched, estimated and reference counts are summed over the split, and the F-measure is computed once.
+    """
+
+    def __init__(self, metric, name: str, batch_size: int):
+        """
+        Input:
+            metric: the config's TimeEventFMeasure (label_freq: the DBN's fps; tol; threshold)
+            name: the monitored metric's name, "beat_f1" or "downbeat_f1" (BEAT_HEADS)
+            batch_size: unused (the F-measure is computed over the whole split)
+        """
+        self.head, self.threshold, self.dbn = BEAT_HEADS[name], metric.threshold, batched_dbn(metric.label_freq)
+        fps, self.window = metric.label_freq, math.floor(metric.tol * metric.label_freq)
+        if min(abs(k / fps - metric.tol) for k in (self.window, self.window + 1)) < 1e-4:
+            raise ValueError(f"tol {metric.tol} s is too close to a whole number of frames at {fps} fps")
+        # DBN beats are more than two windows apart, so no reference beat is within reach of two of them: the maximum
+        # matching mir_eval finds is then the number of beats with a reference beat within the window
+        if self.dbn.min_beat_gap <= 2 * self.window:
+            raise ValueError(f"DBN beats can be {self.dbn.min_beat_gap} frames apart, the window is {self.window}")
+        self.counts = 0                                                  # [3, P]: matched, estimated, reference beats
+
+    def update(self, logits: torch.Tensor, labels: torch.Tensor) -> None:
+        """
+        Input:
+            logits: [P, B * T, 3] of the next B segments (beat, downbeat, tempo)
+            labels: [B, T, 2] beat and downbeat masks
+        """
+        probes, (segments, frames) = len(logits), labels.shape[:2]
+        act = torch.sigmoid(logits[..., self.head]).reshape(probes * segments, frames)
+        est = self.dbn.beats(act).view(probes, segments, frames) & (1.0 > self.threshold)   # mask: 1 at each beat
+        ref = labels[..., self.head] > self.threshold                                       # [B, T]
+        near_ref = F.max_pool1d(ref[:, None].float(), 2 * self.window + 1, 1, self.window)[:, 0] > 0
+        self.counts = self.counts + torch.stack([(est & near_ref).sum(dim=(1, 2)), est.sum(dim=(1, 2)),
+                                                 ref.sum().expand(probes)])
+
+    def compute(self) -> torch.Tensor:
+        """
+        Output:
+            [P] float64, TimeEventFMeasure's value (float32, as MARBLE logs it): 1 without estimated and reference
+            beats, 0 without either or without matches, else mir_eval's F-measure
+        """
+        matched, estimated, reference = self.counts.double()
+        precision, recall = matched / estimated, matched / reference
+        f1 = 2.0 * precision * recall / (precision + recall)
+        f1 = torch.where((estimated == 0) | (reference == 0) | (matched == 0), 0.0, f1)
+        return torch.where((estimated == 0) & (reference == 0), 1.0, f1).float().double()
+
+
 # Loss class_path -> how the targets are passed to it (class indices, or floats like the logits) and the
 # transform MARBLE's probe applies to (track-merged) logits before its metrics. MARBLE's own frame-level losses are
 # computed as the torch loss they wrap (`as`; extract.py crops frames to equal length, their time_dim_mismatch_tol);
@@ -307,29 +364,31 @@ LOSSES = {
 # batch's metric values (BaseTask), averaged over batches weighted by batch size.
 FRAME_TEST_DECODING = {"marble.tasks.GTZANBeatTracking.probe.ProbeAudioTask": (decode_beats, BEAT_HEADS)}
 
-# Monitored metric class_path -> how every probe is scored at once (clip-level tasks: a `scorer` of all segment or
-# song predictions; frame-level tasks: a `monitor` class that accumulates counts batch by batch), and the init_args
-# MARBLE's configs give the metric. A config may set only these (to these values) and ANY_VALUE_ARGS; settings it
-# leaves out take the metric's defaults, which the scorer computes. Each entry is tested against its metric class
-# in tests/test_grid_search.py. A metric not listed raises KeyError.
+# Monitored metric class_path -> how every probe is scored at once. Clip-level tasks: a `scorer` of all segment or
+# song predictions, and the init_args MARBLE's configs give the metric; a config may set only these (to these
+# values) and ANY_VALUE_ARGS, and settings it leaves out take the metric's defaults, which the scorer computes.
+# Frame-level tasks: a `monitor` class that accumulates batch by batch, built from the config's own metric object,
+# whose settings it follows. Each entry is tested against its metric class in tests/test_grid_search.py. A metric
+# not listed raises KeyError.
 MONITOR_METRICS = {
     "torchmetrics.Accuracy":                  {"scorer": accuracy,     "init_args": {"task": "multiclass"}},
     "marble.tasks.GS.probe.KeyWeightedScore": {"scorer": gs_key_score, "init_args": {}},
     "torchmetrics.AUROC":                     {"scorer": macro_auroc,
                                                "init_args": {"task": "multilabel", "average": "macro"}},
     "torchmetrics.R2Score":                   {"scorer": uniform_r2,   "init_args": {"multioutput": "uniform_average"}},
-    "marble.tasks.Chords1217.probe.ChordAccuracy": {"monitor": ChordAccuracyMonitor, "init_args": {"ignore_index": -1}},
+    "marble.tasks.Chords1217.probe.ChordAccuracy":               {"monitor": ChordAccuracyMonitor},
+    "marble.tasks.GTZANBeatTracking.metrics.TimeEventFMeasure": {"monitor": BeatF1Monitor},
 }
-# Settings that may take any value: the number of classes or tags, and the frame-length tolerance of frame-level
-# metrics (extract.py crops features and labels to the same number of frames)
-ANY_VALUE_ARGS = ("num_classes", "num_labels", "time_dim_mismatch_tol")
+ANY_VALUE_ARGS = ("num_classes", "num_labels")           # the number of classes or tags: any value
 
 
-def monitor_factory(metric_cfg: dict, transform: callable, merger: TrackMerger, batch_size: int) -> callable:
+def monitor_factory(name: str, metric_cfg: dict, transform: callable, merger: TrackMerger,
+                    batch_size: int | None) -> callable:
     """
     What makes a fresh monitor of the monitored validation metric, which scores every probe of a stack at once as
-    the config's own metric class would. A config setting what the monitor does not compute is refused.
+    the config's own metric class would. A config setting what a clip-level scorer does not compute is refused.
     Input:
+        name: the monitored metric's name in the config, e.g. "auroc", "beat_f1"
         metric_cfg: {"class_path", "init_args"} of the monitored metric
         transform: the loss's transform (LOSSES)
         merger: TrackMerger of the validation split (used by clip-level tasks)
@@ -341,10 +400,10 @@ def monitor_factory(metric_cfg: dict, transform: callable, merger: TrackMerger, 
     #                       args = {"task": "multilabel", "num_labels": 50, "average": "macro"}
     metric, args = metric_cfg["class_path"], metric_cfg.get("init_args", {})
     entry = MONITOR_METRICS[metric]                                       # KeyError for an unsupported metric
+    if "monitor" in entry:                                                # frame-level: follows the metric object
+        return partial(entry["monitor"], instantiate_from_config(metric_cfg), name, batch_size)
     unsupported = {k: v for k, v in args.items()
                    if k not in ANY_VALUE_ARGS and (k, v) not in entry["init_args"].items()}
     if unsupported:
-        raise ValueError(f"the {metric} monitor computes {entry['init_args']}; the config also sets {unsupported}")
-    if "monitor" in entry:
-        return lambda: entry["monitor"](batch_size)
-    return lambda: SegmentMonitor(entry["scorer"], transform, merger, batch_size)
+        raise ValueError(f"the {metric} scorer computes {entry['init_args']}; the config also sets {unsupported}")
+    return partial(SegmentMonitor, entry["scorer"], transform, merger, batch_size)

@@ -310,7 +310,8 @@ def main() -> None:
     transform = LOSSES[losses[0]["class_path"]]["transform"]              # applied before metrics: sigmoid / identity
     per_song = task_cfg["model"]["class_path"] in VALIDATE_PER_SONG
     val_keys = cache["val"]["keys"] if per_song else range(len(cache["val"]["keys"]))   # a key per segment: no merging
-    new_monitor = monitor_factory(model_args["metrics"]["val"][train_cfg["monitor_metric"]], transform,
+    monitor = train_cfg["monitor_metric"]
+    new_monitor = monitor_factory(monitor, model_args["metrics"]["val"][monitor], transform,
                                   TrackMerger(val_keys, cache["val"]["labels"]).to(device),
                                   None if per_song else marble_batch_size)
 

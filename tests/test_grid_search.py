@@ -8,8 +8,10 @@ Tests for marble.grid_search:
       with cross-entropy (GS) and with BCE on multi-hot tags (MTT);
     - per-probe dropout, ReduceLROnPlateau and EarlyStopping behave like nn.Dropout, torch and Lightning;
     - every MONITOR_METRICS entry equals its metric class as MARBLE logs it (per segment batch by batch, or per
-      song; chord accuracy per batch), ties and tags without positives included; every LOSSES entry gives MARBLE's
-      loss (several weighted losses for beat tracking) and output transform; unsupported settings are refused;
+      song; chord accuracy per batch; beat F-measure over the split), ties and tags without positives included;
+    - the batched DBN (dbn.py) gives madmom's beats at the frame rates of MARBLE's beat configs;
+    - every LOSSES entry gives MARBLE's loss (several weighted losses for beat tracking) and output transform;
+      unsupported settings are refused;
     - validation and test scores of clip-level and frame-level tasks (chords, beat tracking with madmom's DBN)
       equal MARBLE's probe computation;
     - the per-frame cache (bf16 on disk, labels cropped, frame sums), track merging, grid expansion with probe
@@ -35,6 +37,7 @@ from lightning.pytorch.callbacks import EarlyStopping
 
 from marble.core.base_task import BaseTask
 from marble.core.utils import get_obj_from_str, instantiate_from_config
+from marble.grid_search.dbn import BatchedDBN
 from marble.grid_search.extract import extract_split, load_split
 from marble.grid_search.run import normalize_data, per_probe_loss, score_test_split, validation_scores, zscore_stats
 from marble.grid_search.scoring import (LOSSES, MONITOR_METRICS, VALIDATE_PER_SONG, TrackMerger, average_ranks,
@@ -421,7 +424,7 @@ def test_monitor_scorers_match_torchmetrics() -> None:
         merger = TrackMerger(range(len(labels)), labels)            # a key per segment
 
         def monitored(batch_size: int | None) -> torch.Tensor:
-            monitor = monitor_factory(metric_cfg, identity, merger, batch_size)()
+            monitor = monitor_factory(name, metric_cfg, identity, merger, batch_size)()
             for chunk in preds.split(64, dim=1):                     # our validation batches
                 monitor.update(chunk, None)
             return monitor.compute()
@@ -448,7 +451,7 @@ def test_monitor_scorers_match_torchmetrics() -> None:
     auroc_partial = {**auroc, "init_args": {**auroc["init_args"], "max_fpr": 0.5}}
     for cfg, error in ((val_metrics["f1"], KeyError), (auroc_micro, ValueError), (auroc_partial, ValueError)):
         try:
-            monitor_factory(cfg, identity, None, None)
+            monitor_factory("auroc", cfg, identity, None, None)
         except error:
             continue
         raise AssertionError(f"{cfg} must be refused with {error.__name__}")
@@ -459,7 +462,9 @@ def test_chord_monitor_matches_marble() -> None:
     Chord accuracy as MARBLE logs it: ChordAccuracy's value on each validation batch of the config's batch size,
     averaged over batches weighted by batch size; a batch without valid frames counts 0.
     """
-    assert {k for k, e in MONITOR_METRICS.items() if "monitor" in e} == {"marble.tasks.Chords1217.probe.ChordAccuracy"}
+    assert {k for k, e in MONITOR_METRICS.items() if "monitor" in e} == {
+        "marble.tasks.Chords1217.probe.ChordAccuracy", "marble.tasks.GTZANBeatTracking.metrics.TimeEventFMeasure"}, \
+        "every frame-level MONITOR_METRICS entry needs a test (this one and test_beat_monitor_matches_marble)"
     task_cfg = load_yaml(CHORD_CONFIG)
     metric_cfg = task_cfg["model"]["init_args"]["metrics"]["val"]["acc"]
     batch = task_cfg["data"]["init_args"]["batch_size"]
@@ -470,7 +475,7 @@ def test_chord_monitor_matches_marble() -> None:
     labels[16:] = -1                                                 # MARBLE's last batch: no valid frame
     logits = torch.randn(n_probes, segments, frames, classes, generator=gen)
     logits[1] += 10 * F.one_hot(labels.clamp(min=0), classes)
-    monitor = monitor_factory(metric_cfg, identity, None, batch)()
+    monitor = monitor_factory("acc", metric_cfg, identity, None, batch)()
     for start, stop in ((0, 16), (16, segments)):                    # our validation batches
         monitor.update(logits[:, start:stop].flatten(1, 2), labels[start:stop])
     score = monitor.compute()
@@ -479,6 +484,76 @@ def test_chord_monitor_matches_marble() -> None:
         expected = sum(float(metric(logits[p, s:s + batch], labels[s:s + batch])) * len(labels[s:s + batch])
                        for s in range(0, segments, batch)) / segments
         assert math.isclose(float(score[p]), expected, rel_tol=1e-6), (p, score[p], expected)   # MARBLE: float32
+
+
+def _beat_activations(fps: int, frames: int, gen: torch.Generator) -> torch.Tensor:
+    """Beat activations [13, frames]: noisy pulses at 5 tempi, random, constant (ties), near-zero, zero, 0/1."""
+    t = torch.arange(frames)
+    rows = []
+    for bpm in (60, 87, 120, 151, 200):
+        period = 60 * fps / bpm
+        offset = (t - float(torch.rand(1, generator=gen)) * period + period / 2) % period - period / 2
+        rows.append((0.8 * torch.exp(-0.5 * (offset / 1.5) ** 2) + 0.2 * torch.rand(frames, generator=gen)))
+    rows += [torch.rand(frames, generator=gen) for _ in range(4)]
+    rows += [torch.full((frames,), 0.5), torch.full((frames,), 1e-6), torch.zeros(frames), (t % 20 == 0).float()]
+    return torch.stack(rows).float()
+
+
+def test_batched_dbn_matches_madmom() -> None:
+    """
+    BatchedDBN gives the beats of madmom's DBNBeatTrackingProcessor (MARBLE's beat decoding, as a mask by
+    times_to_mask) at every frame rate of MARBLE's beat configs, in chunks; on the GPU when there is one.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gen = torch.Generator().manual_seed(9)
+    for fps in (25, 50, 75):
+        frames = 6 * fps
+        act = _beat_activations(fps, frames, gen)
+        dbn = DBNBeatTrackingProcessor(fps=fps)
+        expected = torch.stack([torch.from_numpy(times_to_mask(dbn(a.numpy()), frames, fps) > 0) for a in act])
+        for chunk in (len(act), 4):
+            beats = BatchedDBN(fps).beats(act.to(device), chunk=chunk).cpu()
+            for i in range(len(act)):
+                assert torch.equal(beats[i], expected[i]), (fps, chunk, i, beats[i].nonzero().flatten(),
+                                                            expected[i].nonzero().flatten())
+
+
+def test_beat_monitor_matches_marble() -> None:
+    """
+    The beat and downbeat F-measure as MARBLE's validation computes it: madmom's DBN on the sigmoid of each
+    segment's head, TimeEventFMeasure accumulated over the split; reference beats closer together than the
+    tolerance, a probe without any beat and a segment without reference beats included.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    task_cfg = load_yaml(BEAT_CONFIG)
+    metric_cfgs = task_cfg["model"]["init_args"]["metrics"]["val"]
+    fps = metric_cfgs["beat_f1"]["init_args"]["label_freq"]
+    gen = torch.Generator().manual_seed(10)
+    segments, frames = 5, 6 * fps
+    labels = torch.zeros(segments, frames, 2)
+    for b in range(segments - 1):                                   # the last segment has no reference beats
+        period = int(60 * fps / (80 + 25 * b))
+        beats = torch.arange(int(torch.randint(period, (1,), generator=gen)), frames, period)
+        labels[b, beats, 0] = 1
+        labels[b, beats[::4], 1] = 1
+    labels[0, 3, 0] = labels[0, 5, 0] = 1                            # two reference beats within one tolerance
+    pulse = F.max_pool1d(labels.permute(0, 2, 1), 5, 1, 2).permute(0, 2, 1)          # [B, T, 2]
+    logits = torch.randn(4, segments, frames, 3, generator=gen)
+    logits[0, ..., :2] += 8 * pulse - 4                              # a good probe
+    logits[1, ..., :2] += 8 * pulse.roll(4, dims=1) - 4              # beats a little late
+    logits[3] = -200                                                 # sigmoid 0: no beats
+    for name, head in (("beat_f1", 0), ("downbeat_f1", 1)):
+        monitor = monitor_factory(name, metric_cfgs[name], torch.sigmoid, None, None)()
+        for start, stop in ((0, 3), (3, segments)):                  # our validation batches
+            monitor.update(logits[:, start:stop].flatten(1, 2).to(device), labels[start:stop].to(device))
+        score = monitor.compute().cpu()
+        dbn = DBNBeatTrackingProcessor(fps=fps)
+        for p in range(len(logits)):                                 # MARBLE's validation_step, segment by segment
+            metric = instantiate_from_config(metric_cfgs[name])
+            for b in range(segments):
+                est = dbn(torch.sigmoid(logits[p, b, :, head]).numpy())
+                metric.update(torch.from_numpy(times_to_mask(est, frames, fps))[None], labels[b:b + 1, :, head])
+            assert float(score[p]) == float(metric.compute()), (name, p, float(score[p]), float(metric.compute()))
 
 
 def _loss_case(config: Path, n_probes: int, gen: torch.Generator) -> tuple:
@@ -561,7 +636,8 @@ def test_scores_match_marble_clip_level() -> None:
         task_cfg = load_yaml(config)
         train_cfg = merge_cfg(load_yaml(GRID), task_cfg)
         out_dim = train_cfg["out_dim"]
-        metric_cfg = task_cfg["model"]["init_args"]["metrics"]["val"][train_cfg["monitor_metric"]]
+        monitor = train_cfg["monitor_metric"]
+        metric_cfg = task_cfg["model"]["init_args"]["metrics"]["val"][monitor]
         batch = task_cfg["data"]["init_args"]["batch_size"]
         transform = LOSSES[task_cfg["model"]["init_args"]["losses"][0]["class_path"]]["transform"]
         track_labels = {GS_CONFIG: torch.randint(out_dim, (tracks,), generator=gen),
@@ -575,7 +651,8 @@ def test_scores_match_marble_clip_level() -> None:
                               in_dim, (16,), out_dim, torch.nn.ReLU()).eval()
         per_song = task_cfg["model"]["class_path"] in VALIDATE_PER_SONG           # GS, EMO: segments; MTT: songs
         val_keys = keys if per_song else range(len(keys))                           # as run.py's main
-        new_monitor = monitor_factory(metric_cfg, transform, TrackMerger(val_keys, labels), None if per_song else batch)
+        new_monitor = monitor_factory(monitor, metric_cfg, transform, TrackMerger(val_keys, labels),
+                                      None if per_song else batch)
         (val,) = validation_scores([model], split, 32, normalize, new_monitor)
         test = score_test_split(model, split, batch, normalize, task_cfg, transform, TrackMerger(keys, labels))
         with torch.no_grad():
