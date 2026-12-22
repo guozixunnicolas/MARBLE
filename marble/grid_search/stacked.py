@@ -221,21 +221,27 @@ class ProbeGroup:
 
 
 def train_stacks(stacks: list[ProbeGroup], epoch_batches: Callable[[int], Iterable], normalize: Callable,
-                 loss_fn: Callable, evaluate: Callable, max_epochs: int) -> list[dict]:
+                 loss_fn: Callable, evaluate: Callable, max_epochs: int,
+                 micro_batch_size: int | None = None) -> list[dict]:
     """
     Train stacks with MARBLE's loop, reading the training data once per epoch for all of them: every epoch draws
-    one random order of the training segments, shared by every probe, and reads it in batches of the largest batch
-    size; a stack with a smaller batch size takes consecutive slices of each batch, which gives exactly the batches
-    of its own size in that order. After each epoch the validation score of each probe updates its best epoch,
-    learning-rate schedule and early stopping. Stopped probes keep their parameters while the others continue.
+    one random order of the training segments, shared by every probe, and reads it in chunks of the largest batch
+    size, or of micro_batch_size segments. A stack whose batch size is at most a chunk takes consecutive slices of
+    each chunk. A larger batch is made of consecutive chunks: their gradients add up before the optimizer step, each
+    weighted by its share of the batch's segments, as MARBLE's accumulate_grad_batches does. Either way a stack
+    trains on exactly the batches of its own size in that order. After each epoch the validation score of each probe
+    updates its best epoch, learning-rate schedule and early stopping. Stopped probes keep their parameters while the
+    others continue.
     Input:
-        stacks: the stacks; every batch size must divide the largest
-        epoch_batches: function (batch size) -> iterable of (feats, labels) batches of segments in a new random order
+        stacks: the stacks
+        epoch_batches: function (chunk size) -> iterable of (feats, labels) chunks of segments in a new random order
         normalize: function (feats, labels) -> (x [2, R, L, H], y [R, ...]) on the device, raw and z-scored
             features (run.normalize_data)
         loss_fn: (logits [P, R, C], y [R, ...]) -> [P] mean loss of each probe
         evaluate: function (list of models) -> list of [P] float64 validation scores, one per model
         max_epochs: MARBLE's trainer.max_epochs
+        micro_batch_size: segments per read and per forward pass, to bound memory (frame-level tasks); None = the
+            largest batch size. Every batch size must be a multiple or a divisor of it
     Output:
         one dict per stack, row p for probe p:
             best_val:    [P] float64, best validation score (monitor; see VALIDATE_PER_SONG) over its epochs
@@ -249,11 +255,12 @@ def train_stacks(stacks: list[ProbeGroup], epoch_batches: Callable[[int], Iterab
             last_params: {parameter name: [P, ...]}, each probe's parameters at its last epoch, the weights MARBLE
                          tests (LoadLatestCheckpointCallback)
     Example:
-        GiantSteps, our encoder, JukeMIR grid: 4 stacks (linear / MLP[512] x batch 64 / 256), P = 468 or 1404
+        GiantSteps, our encoder, JukeMIR grid: 4 stacks (linear / MLP[512] x batch 64 / 256), P = 468 or 1404, read
+        in chunks of 256 segments; GTZAN beat tracking: the same batch sizes, read in chunks of 32 segments
     """
-    largest = max(stack.batch_size for stack in stacks)
-    if any(largest % stack.batch_size for stack in stacks):
-        raise ValueError(f"every batch size must divide the largest ({largest})")
+    chunk = micro_batch_size or max(stack.batch_size for stack in stacks)
+    if any(max(chunk, stack.batch_size) % min(chunk, stack.batch_size) for stack in stacks):
+        raise ValueError(f"every batch size must be a multiple or a divisor of the chunk size {chunk}")
     records = []
     for stack in stacks:
         n, device = len(stack.optimizer.lr), stack.optimizer.lr.device
@@ -271,16 +278,30 @@ def train_stacks(stacks: list[ProbeGroup], epoch_batches: Callable[[int], Iterab
             break
         for k in live:
             stacks[k].model.train()
-        for feats, labels in epoch_batches(largest):
-            for size in sorted({stacks[k].batch_size for k in live}):
+        piece_size = {k: min(stacks[k].batch_size, chunk) for k in live}      # segments per forward pass
+        seen = dict.fromkeys(live, 0)                                           # segments of the batch so far
+        for feats, labels in epoch_batches(chunk):
+            for size in sorted(set(piece_size.values())):
                 for start in range(0, len(labels), size):
                     x, y = normalize(feats[start:start + size], labels[start:start + size])
+                    n = len(labels[start:start + size])
                     for k in live:
-                        if stacks[k].batch_size == size:
+                        if piece_size[k] == size:
+                            batch_size = stacks[k].batch_size
+                            if not seen[k]:
+                                stacks[k].model.zero_grad(set_to_none=True)
                             loss = loss_fn(stacks[k].model(x).float(), y).sum()   # sum: each probe its own gradient
-                            stacks[k].model.zero_grad(set_to_none=True)
-                            loss.backward()
-                            stacks[k].optimizer.step(records[k]["active"])
+                            (loss if batch_size <= chunk else loss * (n / batch_size)).backward()
+                            seen[k] += n
+                            if batch_size <= chunk or seen[k] == batch_size:
+                                stacks[k].optimizer.step(records[k]["active"])
+                                seen[k] = 0
+        for k in live:                               # the epoch's last batch, short: its mean over the segments seen
+            if seen[k]:
+                for p in stacks[k].model.parameters():
+                    if p.grad is not None:
+                        p.grad *= stacks[k].batch_size / seen[k]
+                stacks[k].optimizer.step(records[k]["active"])
         vals = evaluate([stacks[k].model for k in live])
         for k, val in zip(live, vals):
             stack, record = stacks[k], records[k]

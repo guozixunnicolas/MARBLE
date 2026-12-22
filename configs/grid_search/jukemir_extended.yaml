@@ -19,7 +19,9 @@ training:
   precision: bf16               # autocast while training probes [bf16 x56, 32 x3 (ChromaTA), 16 x1 (CLaMP3)]
   max_epochs: 100               # most tolerant [20 x20, 50 x36, 100 x4]
   activation: torch.nn.ReLU     # after each hidden layer; all 60
-  probes_per_stack: null        # no limit: clip-level probes fit in GPU memory
+  # Frame-level tasks only (every frame is a training row; clip-level probes all fit at once), to bound GPU memory:
+  frame_probes_per_stack: 128   # largest stack of probes trained together
+  frame_micro_batch_size: 32    # segments per read and per forward pass; a batch's gradients add up over its chunks
   optimizer:                    # torch.optim.Adam at torch defaults; all 60
     betas: [0.9, 0.999]
     eps: 1.0e-8

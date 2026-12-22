@@ -5,7 +5,8 @@ Tests for marble.grid_search:
       ChordCrossEntropyLoss, one row per frame);
     - train_stacks (two batch sizes sharing one data pass, shuffles, plateau, early stopping, best and last epoch)
       matches the same probes trained one at a time with torch Adam, ReduceLROnPlateau and Lightning EarlyStopping,
-      with cross-entropy (GS) and with BCE on multi-hot tags (MTT);
+      with cross-entropy (GS) and with BCE on multi-hot tags (MTT), also when a batch is read in smaller chunks
+      whose gradients add up;
     - per-probe dropout, ReduceLROnPlateau and EarlyStopping behave like nn.Dropout, torch and Lightning;
     - every MONITOR_METRICS entry equals its metric class as MARBLE logs it (per segment batch by batch, or per
       song; chord accuracy per batch; beat F-measure over the split), ties and tags without positives included;
@@ -58,7 +59,6 @@ EMO_CONFIG = ROOT / "configs/probe.MERT-v1-95M.EMO.yaml"              # regressi
 CHORD_CONFIG = ROOT / "configs/probe.MERT-v1-95M.Chords1217.yaml"     # per frame: chord CE, chord accuracy
 BEAT_CONFIG = ROOT / "configs/probe.MERT-v1-95M.GTZANBeatTracking.yaml"   # per frame: 3 weighted losses, DBN
 GRID = ROOT / "configs/grid_search/jukemir.yaml"
-FRAME_GRID = ROOT / "configs/grid_search/jukemir_frame.yaml"
 
 
 def _marble_probe(layer: int, num_layers: int, in_dim: int, hidden: list, out_dim: int,
@@ -169,15 +169,17 @@ def test_stack_matches_marble_modules() -> None:
         torch.set_default_dtype(default)
 
 
-def _check_train_stacks_match_serial(hidden: list, multilabel: bool = False) -> float:
+def _check_train_stacks_match_serial(hidden: list, multilabel: bool = False, micro_batch_size: int | None = None
+                                     ) -> float:
     """
     Train 6 probes with train_stacks, as two stacks of batch size 12 and 4 sharing every epoch's shuffle, and the
     same 6 one at a time (MARBLE's modules, torch Adam and ReduceLROnPlateau, Lightning EarlyStopping) on the same
-    shuffles; compare every result train_stacks returns. float32, as in real runs: values agree up to rounding,
-    decisions (epochs, stopping, best epoch) exactly.
+    shuffles, in whole batches; compare every result train_stacks returns. float32, as in real runs: values agree up
+    to rounding, decisions (epochs, stopping, best epoch) exactly.
     Input:
         hidden: MLP hidden layers ([] = linear probe)
         multilabel: False = classes with cross-entropy (GS config's loss), True = multi-hot tags with BCE (MTT's)
+        micro_batch_size: train_stacks's; 4 = batches of 12 from 3 chunks of 4 (the last, of 10: 4 + 4 + 2)
     Output:
         the largest difference between the two, over all compared values
     """
@@ -237,7 +239,7 @@ def _check_train_stacks_match_serial(hidden: list, multilabel: bool = False) -> 
         return ((feats[:n_train][i], y[i]) for i in order.split(size))
 
     records = train_stacks(stacks, epoch_batches, partial(normalize_data, mean=mean, std=std), loss_fn, evaluate,
-                           max_epochs)
+                           max_epochs, micro_batch_size)
 
     def train_serial(p: int, size: int) -> dict:
         """Probe p alone, on the shuffles train_stacks drew."""
@@ -299,8 +301,10 @@ def _check_train_stacks_match_serial(hidden: list, multilabel: bool = False) -> 
 
 def test_train_stacks_match_serial() -> None:
     for hidden, multilabel in (([], False), ([7], False), ([], True), ([7], True)):    # linear and MLP probes
-        diff = _check_train_stacks_match_serial(hidden, multilabel)
-        print(f"train_stacks vs serial, hidden {hidden}, multilabel {multilabel}: max difference {diff:.1e}")
+        for micro_batch_size in (None, 4):
+            diff = _check_train_stacks_match_serial(hidden, multilabel, micro_batch_size)
+            print(f"train_stacks vs serial, hidden {hidden}, multilabel {multilabel}, micro batch {micro_batch_size}: "
+                  f"max difference {diff:.1e}")
 
 
 def test_dropout_rate_and_scale() -> None:
@@ -749,9 +753,7 @@ def test_grid_expansion() -> None:
     assert len(settings) == 26 * 144
     assert all(s["dropout"] == 0 for s in settings if not s["hidden_layers"])
     assert sorted(len(g) for g in group_batchable_settings(settings)) == [468, 468, 1404, 1404]
-    frame_grid = load_yaml(FRAME_GRID)
-    settings = get_all_probe_settings(frame_grid["grid"], num_layers=25)
-    per_stack = frame_grid["training"]["probes_per_stack"]
+    per_stack = load_yaml(GRID)["training"]["frame_probes_per_stack"]                    # frame-level tasks
     groups = group_batchable_settings(settings, per_stack)
     assert sorted(i for g in groups for i in g) == list(range(len(settings)))
     assert all(len(g) <= per_stack and len({(settings[i]["hidden_layers"], settings[i]["batch_size"]) for i in g}) == 1
@@ -762,7 +764,8 @@ def test_grid_expansion() -> None:
 def test_merge_cfg() -> None:
     grid_search_cfg = load_yaml(GRID)
     assert merge_cfg(grid_search_cfg, load_yaml(GS_CONFIG)) == {
-        "seed": 1234, "precision": "bf16", "max_epochs": 100, "activation": "torch.nn.ReLU", "probes_per_stack": None,
+        "seed": 1234, "precision": "bf16", "max_epochs": 100, "activation": "torch.nn.ReLU",
+        "frame_probes_per_stack": 128, "frame_micro_batch_size": 32,
         "optimizer": {"betas": (0.9, 0.999), "eps": 1e-8},
         "early_stopping": {"patience": 20, "min_delta": 0.0},
         "lr_plateau": {"factor": 0.5, "patience": 6, "threshold": 1e-4, "threshold_mode": "rel", "cooldown": 0,
@@ -777,8 +780,8 @@ def test_merge_cfg() -> None:
         raise AssertionError("an unknown training key must be refused")
     for config, monitor in (("probe.MuQ.GTZANGenre.yaml", "val/acc"), ("probe.MERT-v1-95M.MTGTop50.yaml", "val/auroc")):
         assert merge_cfg(grid_search_cfg, load_yaml(ROOT / "configs" / config))["monitor"] == monitor
-    beat = merge_cfg(load_yaml(FRAME_GRID), load_yaml(BEAT_CONFIG))
-    assert (beat["out_dim"], beat["monitor"], beat["probes_per_stack"]) == (3, "val/beat_f1", 128)
+    beat = merge_cfg(grid_search_cfg, load_yaml(BEAT_CONFIG))
+    assert (beat["out_dim"], beat["monitor"]) == (3, "val/beat_f1")
 
 
 def test_extract_per_frame(tmp_path: Path) -> None:
@@ -843,14 +846,15 @@ def _write_chord_cache(features: Path, gen: torch.Generator) -> None:
 
 
 def _run_end_to_end(tmp_path: Path, config: Path, write_cache: callable, batch_sizes: list,
-                    probes_per_stack: int | None) -> None:
+                    frame_training: dict | None = None) -> None:
     """
     Write synthetic cached features for a task, run marble.grid_search.run on them, and check the report.
     Input:
         tmp_path: empty folder
         config: MARBLE probe config of the task
         write_cache: function (features folder, generator) writing {split}.pt (and .npy for frame-level tasks)
-        batch_sizes, probes_per_stack: grid batch sizes and training probes_per_stack
+        batch_sizes: grid batch sizes
+        frame_training: frame-level training settings replacing the grid file's, e.g. {"frame_probes_per_stack": 3}
     """
     num_layers = 3
     features = tmp_path / "features"
@@ -861,7 +865,7 @@ def _run_end_to_end(tmp_path: Path, config: Path, write_cache: callable, batch_s
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(cfg))
     grid = {"layer": ["each", "weighted_sum"], "standardize": [False, True], "hidden_layers": [[], [16]],
             "batch_size": batch_sizes, "lr": [1e-3], "dropout": [0.5], "weight_decay": [0.0]}
-    training = {**load_yaml(GRID)["training"], "max_epochs": 3, "probes_per_stack": probes_per_stack}
+    training = {**load_yaml(GRID)["training"], "max_epochs": 3, **(frame_training or {})}
     (tmp_path / "grid.yaml").write_text(yaml.safe_dump({"grid": grid, "training": training}))
     out = tmp_path / "results"
     subprocess.run([sys.executable, "-m", "marble.grid_search.run", "-c", str(tmp_path / "config.yaml"),
@@ -891,9 +895,11 @@ def test_run_end_to_end(tmp_path: Path) -> None:
              "EMO": (EMO_CONFIG, lambda n, gen: torch.randn(n, 2, generator=gen))}
     for name, (config, track_labels) in cases.items():
         (tmp_path / name).mkdir()
-        _run_end_to_end(tmp_path / name, config, lambda f, g: _write_clip_cache(f, g, track_labels), [16], None)
-    (tmp_path / "Chords1217").mkdir()                    # per frame; 3 probes per stack: 12 stacks of 2-3 probes
-    _run_end_to_end(tmp_path / "Chords1217", CHORD_CONFIG, _write_chord_cache, [4, 8], 3)
+        _run_end_to_end(tmp_path / name, config, lambda f, g: _write_clip_cache(f, g, track_labels), [16])
+    # Per frame; 3 probes per stack: 12 stacks of 2-3 probes; 24 segments read 8 at a time: batches of 16 from 2 reads
+    (tmp_path / "Chords1217").mkdir()
+    _run_end_to_end(tmp_path / "Chords1217", CHORD_CONFIG, _write_chord_cache, [8, 16],
+                    {"frame_probes_per_stack": 3, "frame_micro_batch_size": 8})
 
 
 if __name__ == "__main__":

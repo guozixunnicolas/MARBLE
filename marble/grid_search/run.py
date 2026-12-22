@@ -318,10 +318,11 @@ def main() -> None:
     # 3. Expand the grid into probe settings, and group them into stacks
     num_layers, in_dim = cache["train"]["feats"].shape[1], cache["train"]["feats"].shape[-1]
     settings = get_all_probe_settings(grid_search_cfg["grid"], num_layers=num_layers)
-    groups = group_batchable_settings(settings, train_cfg["probes_per_stack"])
-    val_batch_size = max(s["batch_size"] for s in settings)            # segments per validation read: speed only
+    groups = group_batchable_settings(settings, train_cfg["frame_probes_per_stack"] if per_frame_task else None)
+    micro_batch_size = train_cfg["frame_micro_batch_size"] if per_frame_task else None   # segments per read: memory
+    val_batch_size = micro_batch_size or max(s["batch_size"] for s in settings)   # segments per validation read
     if per_frame_task and val_batch_size % marble_batch_size:  # frame-level monitors score MARBLE's batches
-        raise ValueError(f"the largest batch size {val_batch_size} must be a multiple of MARBLE's {marble_batch_size}")
+        raise ValueError(f"frame_micro_batch_size {val_batch_size} must be a multiple of MARBLE's {marble_batch_size}")
 
     # 4. Train every stack, reading the training data once per epoch for all of them
     start = time.time()
@@ -334,7 +335,7 @@ def main() -> None:
                                                                                 generator=shuffle)),
         normalize=normalize, loss_fn=loss_fn,
         evaluate=lambda models: validation_scores(models, cache["val"], val_batch_size, normalize, new_monitor),
-        max_epochs=train_cfg["max_epochs"])
+        max_epochs=train_cfg["max_epochs"], micro_batch_size=micro_batch_size)
     seconds = round(time.time() - start, 1)
     # Gather each stack's rows into one tensor per result, in settings order: row i = settings[i]
     results, where = {}, {}

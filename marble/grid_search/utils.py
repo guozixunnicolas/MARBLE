@@ -62,7 +62,8 @@ def get_all_probe_settings(grid: dict, num_layers: int) -> list[dict]:
 
 
 TRAINING_KEYS = {
-    "seed": None, "precision": None, "max_epochs": None, "activation": None, "probes_per_stack": None,
+    "seed": None, "precision": None, "max_epochs": None, "activation": None,
+    "frame_probes_per_stack": None, "frame_micro_batch_size": None,
     "optimizer": {"betas", "eps"},
     "early_stopping": {"patience", "min_delta"},
     "lr_plateau": {"factor", "patience", "threshold", "threshold_mode", "cooldown", "min_lr", "eps"},
@@ -76,7 +77,7 @@ def merge_cfg(grid_search_cfg: dict, task_cfg: dict) -> dict:
         grid_search_cfg: grid file; its `training` section has exactly the keys of TRAINING_KEYS
         task_cfg: MARBLE probe config
     Output:
-        {"seed", "precision", "max_epochs", "activation", "probes_per_stack": int or None (no limit),
+        {"seed", "precision", "max_epochs", "activation", "frame_probes_per_stack", "frame_micro_batch_size",
          "optimizer": {betas, eps}, "early_stopping": {patience, min_delta},
          "lr_plateau": {factor, patience, threshold, threshold_mode, cooldown, min_lr, eps},
          "out_dim": number of outputs, e.g. 24 classes; with several losses (beat tracking) one output per loss,
@@ -98,13 +99,13 @@ def merge_cfg(grid_search_cfg: dict, task_cfg: dict) -> dict:
         raise ValueError(f"monitor {monitor} is not a validation metric")
     stop, plateau = training["early_stopping"], training["lr_plateau"]
     model = task_cfg["model"]["init_args"]
-    per_stack = training["probes_per_stack"]
     return {
         "seed": int(training["seed"]),
         "precision": str(training["precision"]),
         "max_epochs": int(training["max_epochs"]),
         "activation": training["activation"],
-        "probes_per_stack": None if per_stack is None else int(per_stack),
+        "frame_probes_per_stack": int(training["frame_probes_per_stack"]),
+        "frame_micro_batch_size": int(training["frame_micro_batch_size"]),
         "optimizer": {"betas": tuple(float(b) for b in training["optimizer"]["betas"]),
                       "eps": float(training["optimizer"]["eps"])},
         "early_stopping": {"patience": int(stop["patience"]), "min_delta": float(stop["min_delta"])},
