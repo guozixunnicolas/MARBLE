@@ -50,14 +50,17 @@ def zscore_stats(train: dict, per_frame_task: bool, device: torch.device) -> tup
     return mean.to(device, torch.float32), std.to(device, torch.float32)
 
 
-def normalize_data(feats: torch.Tensor, labels: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> tuple:
+def normalize_data(feats: torch.Tensor, labels: torch.Tensor, mean: torch.Tensor, std: torch.Tensor,
+                   dtype: torch.dtype | None = None) -> tuple:
     """
     The probes' input for a batch of segments, raw and z-scored: one row per segment (clip-level), or per frame
     (frame-level).
     Input:
         feats: [B, L, H] or [B, L, T, H]
         labels: [B, ...] or [B, T, ...]
-        mean, std: [L, H] from zscore_stats, on the device and in the dtype of the rows (float32)
+        mean, std: [L, H] from zscore_stats, on the device, float32
+        dtype: of x, None = mean's; torch.bfloat16 when the probes train under bf16 autocast, which rounds their
+            input to bf16 before the first multiply anyway: the same values, half the memory to copy per probe
     Output:
         x: [2, R, L, H], raw (0) and z-scored (1) features; R = B, or B * T
         y: [R, ...] labels
@@ -66,7 +69,7 @@ def normalize_data(feats: torch.Tensor, labels: torch.Tensor, mean: torch.Tensor
     y = labels.to(mean.device, non_blocking=True)
     if f.dim() == 4:                                                  # [B, L, T, H] -> [B * T, L, H]
         f, y = f.transpose(1, 2).flatten(0, 1), y.flatten(0, 1)
-    return torch.stack([f, (f - mean) / std]), y
+    return torch.stack([f, (f - mean) / std]).to(dtype or mean.dtype), y
 
 
 class Segments(Dataset):
@@ -304,7 +307,7 @@ def main() -> None:
         for split in cache.values():
             split.update({k: v.to(device) for k, v in split.items() if torch.is_tensor(v)})
     mean, std = zscore_stats(cache["train"], per_frame_task, device)
-    normalize = partial(normalize_data, mean=mean, std=std)
+    normalize = partial(normalize_data, mean=mean, std=std, dtype=autocast_dtype)
     losses = model_args["losses"]
     loss_fn = per_probe_loss(losses, model_args.get("loss_weights", [1.0] * len(losses)))
     transform = LOSSES[losses[0]["class_path"]]["transform"]              # applied before metrics: sigmoid / identity

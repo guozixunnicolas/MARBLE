@@ -8,6 +8,7 @@ Tests for marble.grid_search:
       with cross-entropy (GS) and with BCE on multi-hot tags (MTT), also when a batch is read in smaller chunks
       whose gradients add up;
     - per-probe dropout, ReduceLROnPlateau and EarlyStopping behave like nn.Dropout, torch and Lightning;
+    - under bf16 autocast, bf16 probe input gives exactly the logits of float32 input (GPU only);
     - every MONITOR_METRICS entry equals its metric class as MARBLE logs it (per segment batch by batch, or per
       song; chord accuracy per batch; beat F-measure over the split), ties and tags without positives included;
     - the batched DBN (dbn.py) gives madmom's beats at the frame rates of MARBLE's beat configs;
@@ -232,9 +233,11 @@ def _check_train_stacks_match_serial(hidden: list, multilabel: bool = False, mic
         with torch.no_grad():
             return [-loss_fn(m(x_val), y_val).double() for m in models]
 
-    orders = []
+    # The shuffles have their own generator, so other random draws (dropout) do not change them. Seed 12: in every
+    # case some probes stop early and some reach max_epochs, so both endings are compared
+    orders, shuffle = [], torch.Generator().manual_seed(12)
     def epoch_batches(size: int):
-        order = torch.randperm(n_train)
+        order = torch.randperm(n_train, generator=shuffle)
         orders.append(order)
         return ((feats[:n_train][i], y[i]) for i in order.split(size))
 
@@ -309,14 +312,32 @@ def test_train_stacks_match_serial() -> None:
 
 def test_dropout_rate_and_scale() -> None:
     torch.manual_seed(0)
-    x = torch.ones(3, 2000, 100)
-    p = torch.tensor([0.0, 0.25, 0.75]).view(3, 1, 1)
-    out = dropout(x, p)
+    rates = [0.0, 0.25, 0.25, 0.75, 0.25]                       # runs of one and of several probes
+    x = torch.ones(len(rates), 2000, 100)
+    out = dropout(x, rates)
     zero = (out == 0).float().mean(dim=(1, 2))
-    assert torch.allclose(zero, p.view(3), atol=0.01), zero
-    for i in range(3):
+    assert torch.allclose(zero, torch.tensor(rates), atol=0.01), zero
+    for i, rate in enumerate(rates):
         kept = out[i][out[i] != 0]
-        assert torch.allclose(kept, torch.full_like(kept, 1 / (1 - p[i].item())))
+        assert torch.allclose(kept, torch.full_like(kept, 1 / (1 - rate)))
+    assert not torch.equal(out[1], out[2])                      # probes of one run draw their own masks
+
+
+def test_bf16_input_gives_same_logits() -> None:
+    """Under bf16 autocast, feeding the probes bf16 features (normalize_data's dtype) changes no logit."""
+    if not torch.cuda.is_available():
+        print("no GPU: skipped")
+        return
+    torch.manual_seed(0)
+    num_layers, in_dim, out_dim = 4, 16, 5
+    feats, labels = torch.randn(6, num_layers, 20, in_dim), torch.randint(out_dim, (6, 20))     # per frame
+    mean, std = torch.randn(num_layers, in_dim).cuda(), torch.rand(num_layers, in_dim).cuda() + 0.5
+    model = StackedProbes(torch.tensor([0, 3, -1, -1]), torch.tensor([False, True, False, True]), torch.zeros(4),
+                          num_layers, in_dim, (8,), out_dim, torch.nn.ReLU(), torch.bfloat16).cuda().eval()
+    with torch.no_grad():
+        fp32 = model(normalize_data(feats, labels, mean, std)[0])
+        bf16 = model(normalize_data(feats, labels, mean, std, torch.bfloat16)[0])
+    assert torch.equal(fp32, bf16)
 
 
 def test_plateau_matches_torch() -> None:

@@ -12,11 +12,13 @@ Probes never share numbers: each probe's loss reaches only its own parameters, a
 update is elementwise with per-probe values. Settings that change array shapes (hidden layers, batch size) are
 shared within a stack.
 """
+import itertools
 import math
 from dataclasses import dataclass
 from typing import Callable, Iterable
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 
@@ -33,16 +35,24 @@ def uniform(shape: tuple, fan_in: int) -> torch.Tensor:
     return torch.empty(shape).uniform_(-bound, bound)
 
 
-def dropout(x: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+def dropout(x: torch.Tensor, rates: list[float]) -> torch.Tensor:
     """
-    nn.Dropout with one drop probability per probe.
+    nn.Dropout with its own drop probability for each probe. PyTorch's dropout takes one probability, so the probes are
+    cut into blocks of neighbours with the same rate (few: the grid lists its settings in order), one call per block.
     Input:
         x: [P, R, D]
-        p: [P, 1, 1] drop probability of each probe, in [0, 1)
+        rates: P drop probabilities, each in [0, 1)
     Output:
-        [P, R, D]: each value zeroed with probability p, the rest scaled by 1 / (1 - p)
+        [P, R, D]: each value of probe p zeroed with probability rates[p], the rest scaled by 1 / (1 - rates[p])
+    Example:
+        rates [0.25, 0.25, 0.25, 0.5, 0.5]: F.dropout(x[0:3], 0.25) and F.dropout(x[3:5], 0.5), joined again
     """
-    return x * (torch.rand_like(x) >= p) / (1 - p)
+    blocks, start = [], 0
+    for rate, same_rate in itertools.groupby(rates):        # groups neighbouring equal rates: (0.25, 3 items), (0.5, 2)
+        end = start + len(list(same_rate))
+        blocks.append(F.dropout(x[start:end], rate))
+        start = end
+    return blocks[0] if len(blocks) == 1 else torch.cat(blocks)   # one block: no copy needed
 
 
 class StackedProbes(nn.Module):
@@ -70,7 +80,7 @@ class StackedProbes(nn.Module):
         self.register_buffer("single_layer_probes", torch.nonzero(layer >= 0).squeeze(1))                # positions
         self.register_buffer("weighted_sum_raw", torch.nonzero((layer < 0) & ~standardize).squeeze(1))   # positions
         self.register_buffer("weighted_sum_zscored", torch.nonzero((layer < 0) & standardize).squeeze(1))
-        self.register_buffer("drop", drop.float().view(-1, 1, 1))
+        self.drop_rates = drop.tolist()
         # LayerWeightedSum is Conv1d(L, 1, kernel_size=1): one weight per layer and a bias. Every probe gets a row, so
         # every parameter has P rows; only weighted-sum probes use theirs, the others never affect the output.
         self.mix_weight = nn.Parameter(uniform((num_probes, num_layers), num_layers))
@@ -95,8 +105,9 @@ class StackedProbes(nn.Module):
             h = x.new_empty(len(self.layer), x.shape[1], x.shape[-1])                # [P, R, H]: each probe's input
             h[single] = x[self.standardize[single], :, self.layer[single]]                           # LayerSelector
             for s, mixed in enumerate((self.weighted_sum_raw, self.weighted_sum_zscored)):         # LayerWeightedSum
-                h[mixed] = (torch.einsum("rlh,pl->prh", x[s], self.mix_weight[mixed])
-                            + self.mix_bias[mixed, None, None]).to(h.dtype)
+                if len(mixed):              # only then is h's gradient needed (to learn the layer weights)
+                    h[mixed] = (torch.einsum("rlh,pl->prh", x[s], self.mix_weight[mixed])
+                                + self.mix_bias[mixed, None, None]).to(h.dtype)
             # MARBLE's MLPDecoder: (Linear -> activation -> Dropout) per hidden layer, then Linear to the logits.
             # With d = [H, *hidden_layers, out_dim]: weights[i] [P, d[i], d[i+1]], biases[i] [P, 1, d[i+1]].
             for i, (w, b) in enumerate(zip(self.weights, self.biases)):
@@ -104,7 +115,7 @@ class StackedProbes(nn.Module):
                 if i < len(self.weights) - 1:       # a hidden layer (every Linear but the last)
                     h = self.activation(h)          # e.g. ReLU, [P, R, d[i+1]]
                     if self.training:               # only in training mode (model.train()), off for evaluation
-                        h = dropout(h, self.drop)   # each probe with its own rate, self.drop [P, 1, 1]
+                        h = dropout(h, self.drop_rates)   # each probe with its own rate
         return h                                    # [P, R, out_dim] logits (bf16 under autocast)
 
 
