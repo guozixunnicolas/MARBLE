@@ -190,8 +190,8 @@ def identity(x: torch.Tensor) -> torch.Tensor:
 class SegmentMonitor:
     """
     The monitored validation metric of a clip-level task for every probe of a stack, as MARBLE logs it. Segment
-    logits are collected over the split and transformed as MARBLE does before its metrics, then scored by a
-    MONITOR_METRICS scorer:
+    logits are summed per song over the split (memory [P, songs, C], not [P, segments, C]), averaged and
+    transformed as MARBLE does before its metrics, then scored by a MONITOR_METRICS scorer:
         per song (VALIDATE_PER_SONG): once, on song logits (mean of each song's segment logits);
         per segment: on each batch of MARBLE's batch size, averaged over batches weighted by batch size (MARBLE logs
             each batch's value; Lightning averages them). Equal to scoring all segments at once for averages over
@@ -206,21 +206,27 @@ class SegmentMonitor:
             merger: TrackMerger of the validation split (one key per segment for per-segment validation)
             batch_size: MARBLE's validation batch size; None = per song
         """
-        self.scorer, self.transform, self.merger, self.batch_size, self.logits = scorer, transform, merger, batch_size, []
+        self.scorer, self.transform, self.merger, self.batch_size = scorer, transform, merger, batch_size
+        self.sums, self.seen = None, 0                                       # [P, songs, C] logit sums; segments so far
 
     def update(self, logits: torch.Tensor, labels: torch.Tensor) -> None:
         """
         Input:
             logits: [P, B, C] of the next B segments, in split order; labels: their labels (unused: merger has them)
         """
-        self.logits.append(logits)
+        if self.sums is None:
+            self.sums = logits.new_zeros(logits.shape[0], len(self.merger.counts), logits.shape[2])
+        self.sums.index_add_(1, self.merger.track[self.seen:self.seen + logits.shape[1]], logits)
+        self.seen += logits.shape[1]
 
     def compute(self) -> torch.Tensor:
         """
         Output:
             [P] float64
         """
-        preds, labels = self.transform(self.merger.merge(torch.cat(self.logits, dim=1))), self.merger.labels
+        if self.seen != len(self.merger.track):
+            raise ValueError(f"{self.seen} validation segments seen, {len(self.merger.track)} expected")
+        preds, labels = self.transform(self.sums / self.merger.counts[None, :, None]), self.merger.labels
         if self.batch_size is None: #per-song validation
             return self.scorer(preds, labels)
         #per-segment validation
