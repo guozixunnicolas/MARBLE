@@ -38,7 +38,8 @@ def uniform(shape: tuple, fan_in: int) -> torch.Tensor:
 def dropout(x: torch.Tensor, rates: list[float]) -> torch.Tensor:
     """
     nn.Dropout with its own drop probability for each probe. PyTorch's dropout takes one probability, so the probes are
-    cut into blocks of neighbours with the same rate (few: the grid lists its settings in order), one call per block.
+    cut into blocks of neighbours with the same rate, one call per block (2-3 blocks in most frame-level groups of the
+    full grid; up to 44 when the rate changes every 3 probes, as in a grid with an explicit layer list).
     Input:
         x: [P, R, D]
         rates: P drop probabilities, each in [0, 1)
@@ -47,11 +48,12 @@ def dropout(x: torch.Tensor, rates: list[float]) -> torch.Tensor:
     Example:
         rates [0.25, 0.25, 0.25, 0.5, 0.5]: F.dropout(x[0:3], 0.25) and F.dropout(x[3:5], 0.5), joined again
     """
-    blocks, start = [], 0
+    sizes, block_rates = [], []
     for rate, same_rate in itertools.groupby(rates):        # groups neighbouring equal rates: (0.25, 3 items), (0.5, 2)
-        end = start + len(list(same_rate))
-        blocks.append(F.dropout(x[start:end], rate))
-        start = end
+        sizes.append(len(list(same_rate)))
+        block_rates.append(rate)
+    # x.split, not x[start:end]: one backward step for all blocks (each slice would build its own full-size gradient)
+    blocks = [F.dropout(block, rate) for block, rate in zip(x.split(sizes), block_rates)]
     return blocks[0] if len(blocks) == 1 else torch.cat(blocks)   # one block: no copy needed
 
 
