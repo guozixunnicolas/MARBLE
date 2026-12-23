@@ -35,6 +35,7 @@ dependencies = [
     "wandb",
     "mir_eval",
     "pretty_midi",
+    "setuptools",    # triton 3.2 (torch.compile on the GPU) imports it without declaring it
     # 安装 Fairseq 前请确保将 pip 降级到 24.0：
     # pip install pip==24.0
     # "fairseq",

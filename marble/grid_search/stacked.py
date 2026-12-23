@@ -104,12 +104,15 @@ class StackedProbes(nn.Module):
         """
         single = self.single_layer_probes
         with torch.autocast(x.device.type, dtype=self.autocast_dtype, enabled=self.autocast_dtype is not None):
-            h = x.new_empty(len(self.layer), x.shape[1], x.shape[-1])                # [P, R, H]: each probe's input
-            h[single] = x[self.standardize[single], :, self.layer[single]]                           # LayerSelector
-            for s, mixed in enumerate((self.weighted_sum_raw, self.weighted_sum_zscored)):         # LayerWeightedSum
-                if len(mixed):              # only then is h's gradient needed (to learn the layer weights)
-                    h[mixed] = (torch.einsum("rlh,pl->prh", x[s], self.mix_weight[mixed])
-                                + self.mix_bias[mixed, None, None]).to(h.dtype)
+            if len(single) == len(self.layer):      # no weighted-sum probe: each probe's input in one gather
+                h = x[self.standardize, :, self.layer]                                     # LayerSelector, [P, R, H]
+            else:
+                h = x.new_empty(len(self.layer), x.shape[1], x.shape[-1])            # [P, R, H]: each probe's input
+                h[single] = x[self.standardize[single], :, self.layer[single]]                       # LayerSelector
+                for s, mixed in enumerate((self.weighted_sum_raw, self.weighted_sum_zscored)):     # LayerWeightedSum
+                    if len(mixed):          # only then is h's gradient needed (to learn the layer weights)
+                        h[mixed] = (torch.einsum("rlh,pl->prh", x[s], self.mix_weight[mixed])
+                                    + self.mix_bias[mixed, None, None]).to(h.dtype)
             # MARBLE's MLPDecoder: (Linear -> activation -> Dropout) per hidden layer, then Linear to the logits.
             # With d = [H, *hidden_layers, out_dim]: weights[i] [P, d[i], d[i+1]], biases[i] [P, 1, d[i+1]].
             for i, (w, b) in enumerate(zip(self.weights, self.biases)):
@@ -119,6 +122,27 @@ class StackedProbes(nn.Module):
                     if self.training:               # only in training mode (model.train()), off for evaluation
                         h = dropout(h, self.drop_rates)   # each probe with its own rate
         return h                                    # [P, R, out_dim] logits (bf16 under autocast)
+
+
+def adam_update(p: torch.Tensor, grad: torch.Tensor, m: torch.Tensor, v: torch.Tensor, lr: torch.Tensor,
+                weight_decay: torch.Tensor, t: torch.Tensor, b1: float, b2: float, eps: float) -> None:
+    """
+    One torch.optim.Adam step (L2 weight decay added to the gradient) on one stacked parameter, in place.
+    Input:
+        p, grad, m, v: [P, ...] the parameter, its gradient, and Adam's first and second moments; p, m, v are updated
+        lr, weight_decay: [P, 1, ...] each probe's learning rate (0 for a stopped probe) and weight decay
+        t: 0-d float64 tensor, the step number (from 1), on p's device: a new step needs no recompiling
+        b1, b2, eps: Adam's betas and eps
+    """
+    g = grad + weight_decay * p
+    m.mul_(b1).add_(g, alpha=1 - b1)
+    v.mul_(b2).addcmul_(g, g, value=1 - b2)
+    p.sub_(lr / (1 - b1 ** t) * m / (v.sqrt() / (1 - b2 ** t).sqrt() + eps))
+
+
+# On the GPU: one kernel that reads p, grad, m and v once and writes p, m and v once, instead of a pass per operation
+# (about 12); Adam was two thirds of the GPU time of a clip-level grid. Compiled at its first call.
+adam_update_gpu = torch.compile(adam_update, dynamic=True)
 
 
 class StackedAdam:
@@ -134,7 +158,8 @@ class StackedAdam:
         """
         self.params = [*model.weights, *model.biases, model.mix_weight, model.mix_bias]   # each: row p = probe p
         self.lr, self.weight_decay = lr, weight_decay
-        self.betas, self.eps, self.t = betas, eps, 0
+        self.betas, self.eps = betas, eps
+        self.t = torch.zeros((), dtype=torch.float64, device=lr.device)          # steps taken
         self.m = [torch.zeros_like(p) for p in self.params]
         self.v = [torch.zeros_like(p) for p in self.params]
 
@@ -146,17 +171,16 @@ class StackedAdam:
             active: [P] bool
         """
         self.t += 1
-        b1, b2 = self.betas
-        c1, c2 = 1 - b1 ** self.t, 1 - b2 ** self.t
         lr = self.lr * active
         for p, m, v in zip(self.params, self.m, self.v):
             if p.grad is None:
                 continue
-            per_probe = lambda t: t.to(p.dtype).view(-1, *[1] * (p.dim() - 1))      # [P] -> [P, 1, ...]
-            g = p.grad + per_probe(self.weight_decay) * p
-            m.mul_(b1).add_(g, alpha=1 - b1)
-            v.mul_(b2).addcmul_(g, g, value=1 - b2)
-            p.sub_(per_probe(lr) / c1 * m / (v.sqrt() / math.sqrt(c2) + self.eps))
+            per_probe = lambda values: values.to(p.dtype).view(-1, *[1] * (p.dim() - 1))   # [P] -> [P, 1, ...]
+            update = adam_update_gpu if p.is_cuda else adam_update
+            # p.detach(): p's memory as a plain tensor; torch.compile fixes the sizes of nn.Parameter inputs, so each
+            # new probe count would compile again
+            update(p.detach(), p.grad, m, v, per_probe(lr), per_probe(self.weight_decay), self.t, *self.betas,
+                   self.eps)
 
 
 class StackedPlateau:

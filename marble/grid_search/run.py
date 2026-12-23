@@ -14,6 +14,7 @@ import math
 import time
 from functools import partial
 from pathlib import Path
+from typing import Iterable, Iterator
 
 import torch
 from torch.utils.data import DataLoader, Dataset
@@ -85,23 +86,56 @@ class Segments(Dataset):
         return self.feats[i].clone(), self.labels[i]
 
 
-def batches(split: dict, batch_size: int, order: torch.Tensor | None = None, workers: int = 8):
+def to_gpu_ahead(chunks: Iterable, device: torch.device) -> Iterator:
+    """
+    Chunks copied to the GPU one ahead, on their own CUDA stream: the copy of the next chunk overlaps the compute on
+    the current one, instead of waiting for it.
+    Input:
+        chunks: iterable of (feats, labels) in pinned CPU memory (a DataLoader with pin_memory)
+        device: a CUDA device
+    Output:
+        iterator of (feats, labels) on the device, ready for the current stream
+    """
+    copy_stream, compute_stream = torch.cuda.Stream(device), torch.cuda.current_stream(device)
+
+    def start_copy(chunk):
+        if chunk is None:
+            return None
+        with torch.cuda.stream(copy_stream):
+            return [t.to(device, non_blocking=True) for t in chunk]
+
+    chunks = iter(chunks)
+    ahead = start_copy(next(chunks, None))
+    while ahead is not None:
+        compute_stream.wait_stream(copy_stream)          # this chunk's copy finishes before compute reads it
+        for t in ahead:
+            t.record_stream(compute_stream)              # its memory is reused only after compute is done with it
+        current, ahead = ahead, start_copy(next(chunks, None))   # the next copy starts now
+        yield tuple(current)
+
+
+def batches(split: dict, batch_size: int, device: torch.device, order: torch.Tensor | None = None,
+            workers: int = 8) -> Iterator:
     """
     Batches of a split's segments.
     Input:
-        split: {"feats": [N, ...], "labels": [N, ...]}; feats on the GPU (clip-level) or read from disk (frame-level)
+        split: {"feats": [N, ...], "labels": [N, ...]}; feats already on the device (clip-level) or read from disk
+               (frame-level)
         batch_size: segments per batch
+        device: where the probes are; batches read from disk are copied there, one ahead on a GPU
         order: [N] order of the segments, None = split order
         workers: DataLoader workers reading from disk
     Output:
-        iterator of (feats [B, ...], labels [B, ...])
+        iterator of (feats [B, ...], labels [B, ...]) on the device
     """
     feats, labels = split["feats"], split["labels"]
     order = torch.arange(len(labels)) if order is None else order
     if feats.is_cuda:
         return ((feats[i], labels[i]) for i in order.to(feats.device).split(batch_size))
-    return iter(DataLoader(Segments(feats, labels), batch_size=batch_size, sampler=order.tolist(),
-                           num_workers=workers, pin_memory=True))
+    on_gpu = device.type == "cuda"
+    loader = DataLoader(Segments(feats, labels), batch_size=batch_size, sampler=order.tolist(), num_workers=workers,
+                        pin_memory=on_gpu)
+    return to_gpu_ahead(loader, device) if on_gpu else iter(loader)
 
 
 def per_probe_loss(loss_cfgs: list[dict], loss_weights: list[float]) -> callable:
@@ -207,9 +241,8 @@ def validation_scores(models: list[StackedProbes], val: dict, batch_size: int, n
     for model in models:
         model.eval()
     monitors = [new_monitor() for _ in models]
-    for feats, labels in batches(val, batch_size):
+    for feats, labels in batches(val, batch_size, next(models[0].parameters()).device):
         x, _ = normalize(feats, labels)
-        labels = labels.to(x.device)
         for model, monitor in zip(models, monitors):
             monitor.update(model(x).float(), labels)
     return [monitor.compute() for monitor in monitors]
@@ -237,8 +270,9 @@ def score_test_split(model: StackedProbes, test: dict, batch_size: int, normaliz
     """
     model.eval()
     metric_cfgs, num_probes = task_cfg["model"]["init_args"]["metrics"]["test"], len(model.layer)
+    device = next(model.parameters()).device
     if merger is not None:
-        logits = torch.cat([model(normalize(f, y)[0]).float() for f, y in batches(test, batch_size)], dim=1)
+        logits = torch.cat([model(normalize(f, y)[0]).float() for f, y in batches(test, batch_size, device)], dim=1)
         preds = transform(merger.merge(logits))
         return [{name: metric_score(cfg, preds[p], merger.labels) for name, cfg in metric_cfgs.items()}
                 for p in range(num_probes)]
@@ -246,9 +280,10 @@ def score_test_split(model: StackedProbes, test: dict, batch_size: int, normaliz
     metrics = [{name: instantiate_from_config(metric_cfgs[name]) for name in names} for _ in range(num_probes)]
     batch_means = [dict.fromkeys(names, 0.0) for _ in range(num_probes)]
     segments = len(test["labels"])
-    for feats, labels in batches(test, batch_size):
+    for feats, labels in batches(test, batch_size, device):
         x, _ = normalize(feats, labels)
         logits = model(x).float().view(num_probes, *labels.shape[:2], -1).cpu()             # [P, B, T, C]
+        labels = labels.cpu()                                         # the test metrics run on the CPU, as MARBLE's
         for p in range(num_probes):
             for name, metric in metrics[p].items():
                 if decode is None:
@@ -334,8 +369,8 @@ def main() -> None:
     shuffle = torch.Generator().manual_seed(train_cfg["seed"])
     records = train_stacks(
         stacks,
-        epoch_batches=lambda size: batches(cache["train"], size, torch.randperm(len(cache["train"]["labels"]),
-                                                                                generator=shuffle)),
+        epoch_batches=lambda size: batches(cache["train"], size, device,
+                                           torch.randperm(len(cache["train"]["labels"]), generator=shuffle)),
         normalize=normalize, loss_fn=loss_fn,
         evaluate=lambda models: validation_scores(models, cache["val"], val_batch_size, normalize, new_monitor),
         max_epochs=train_cfg["max_epochs"], micro_batch_size=micro_batch_size)

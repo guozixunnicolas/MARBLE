@@ -45,7 +45,7 @@ from marble.grid_search.run import normalize_data, per_probe_loss, score_test_sp
 from marble.grid_search.scoring import (LOSSES, MONITOR_METRICS, VALIDATE_PER_SONG, TrackMerger, average_ranks,
                                         identity, macro_auroc, metric_score, monitor_factory)
 from marble.grid_search.stacked import (ProbeGroup, StackedAdam, StackedEarlyStop, StackedPlateau, StackedProbes,
-                                        dropout, train_stacks)
+                                        adam_update, adam_update_gpu, dropout, train_stacks)
 from marble.grid_search.utils import get_all_probe_settings, group_batchable_settings, load_yaml, merge_cfg
 from marble.modules.decoders import MLPDecoder, MLPDecoderKeepTime
 from marble.modules.transforms import LayerSelector, LayerWeightedSum, TimeAvgPool
@@ -310,6 +310,26 @@ def test_train_stacks_match_serial() -> None:
                   f"max difference {diff:.1e}")
 
 
+def test_single_layer_stack_matches_marble() -> None:
+    """A stack without weighted-sum probes (its input gathered in one step) gives each probe MARBLE's output, on raw
+    and z-scored features, per clip and per frame."""
+    torch.manual_seed(0)
+    num_layers, in_dim, out_dim = 4, 6, 5
+    layer, standardize = torch.tensor([0, 3, 1, 3]), torch.tensor([False, True, True, False])
+    model = StackedProbes(layer, standardize, torch.zeros(4), num_layers, in_dim, (7,), out_dim, torch.nn.ReLU()).eval()
+    for per_frame in (False, True):
+        feats = torch.randn((10, num_layers, 3, in_dim) if per_frame else (10, num_layers, in_dim))
+        mean, std = torch.randn(num_layers, in_dim), torch.rand(num_layers, in_dim) + 0.5
+        x, _ = normalize_data(feats, torch.zeros(10, 3) if per_frame else torch.zeros(10), mean, std)
+        zscored = (feats - mean[:, None]) / std[:, None] if per_frame else (feats - mean) / std
+        with torch.no_grad():
+            logits = model(x)                                                    # [P, R, C]
+            for p in range(4):
+                probe = _marble_copy(model, p, layer, num_layers, in_dim, [7], out_dim, per_frame).eval()
+                expected = _marble_forward(probe, zscored if standardize[p] else feats)
+                torch.testing.assert_close(logits[p], expected.reshape(-1, out_dim))
+
+
 def test_dropout_rate_and_scale() -> None:
     torch.manual_seed(0)
     rates = [0.0, 0.25, 0.25, 0.75, 0.25]                       # runs of one and of several probes
@@ -338,6 +358,45 @@ def test_bf16_input_gives_same_logits() -> None:
         fp32 = model(normalize_data(feats, labels, mean, std)[0])
         bf16 = model(normalize_data(feats, labels, mean, std, torch.bfloat16)[0])
     assert torch.equal(fp32, bf16)
+
+
+def test_compiled_adam_matches_plain() -> None:
+    """On the GPU, Adam's update compiled into one kernel matches the plain one to rounding, for every parameter shape
+    of a stack; a stopped probe (learning rate 0) keeps its parameters."""
+    if not torch.cuda.is_available():
+        print("no GPU: skipped")
+        return
+    torch.manual_seed(0)
+    lr = torch.tensor([1e-2, 1e-3, 0.0, 3e-3, 1e-4], device="cuda")
+    wd = torch.tensor([0.0, 1e-3, 1e-4, 1e-2, 0.0], device="cuda")
+    for shape in [(5, 7, 6), (5, 1, 6), (5, 4), (5,)]:              # weights, biases, mix_weight, mix_bias
+        per_probe = lambda values: values.view(-1, *[1] * (len(shape) - 1))
+        p0 = torch.randn(shape, device="cuda")
+        states = {name: [p0.clone(), torch.zeros_like(p0), torch.zeros_like(p0)] for name in ("plain", "compiled")}
+        t = torch.zeros((), dtype=torch.float64, device="cuda")
+        for _ in range(5):
+            t += 1
+            grad = torch.randn(shape, device="cuda")
+            for name, update in (("plain", adam_update), ("compiled", adam_update_gpu)):
+                update(*states[name][:1], grad, *states[name][1:], per_probe(lr), per_probe(wd), t, 0.9, 0.999, 1e-8)
+        for plain, compiled in zip(states["plain"], states["compiled"]):
+            torch.testing.assert_close(compiled, plain, rtol=1e-5, atol=1e-7)
+        assert torch.equal(states["compiled"][0][2], p0[2])          # learning rate 0: unchanged
+
+    # StackedAdam on stacks of new probe counts compiles nothing again (past 8 compiles torch.compile would fall back
+    # to the plain update)
+    def train_step(n_probes: int) -> None:
+        model = StackedProbes(torch.tensor([0, -1] * (n_probes // 2)), torch.zeros(n_probes, dtype=torch.bool),
+                              torch.zeros(n_probes), 4, 6, (7,), 5, torch.nn.ReLU()).cuda()
+        opt = StackedAdam(model, torch.full((n_probes,), 1e-3, dtype=torch.float64, device="cuda"),
+                          torch.zeros(n_probes, dtype=torch.float64, device="cuda"))
+        model(torch.randn(2, 3, 4, 6, device="cuda")).sum().backward()          # x: [raw/z-scored, R, L, H]
+        opt.step(torch.ones(n_probes, dtype=torch.bool, device="cuda"))
+
+    train_step(4)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        for n_probes in (6, 10, 14):
+            train_step(n_probes)
 
 
 def test_plateau_matches_torch() -> None:
