@@ -1,12 +1,11 @@
 # JukeMIR's probe grid (configs/grid_search/jukemir.yaml) extended along the two directions where the best probes
 # sat at the grid's edge on GiantSteps: larger learning rates, and larger MLPs. Everything else, including the
-# training section, is identical, so this grid contains jukemir.yaml's 144 settings per layer and adds 456:
-# linear 2 x 2 x 5 x 3 = 60 and MLP 3 sizes x 2 x 2 x 5 x 3 x 3 = 540, 600 settings per layer.
+# training section, is identical, so this grid contains jukemir.yaml's 54 settings per layer and adds 216:
+# 3 MLP sizes x 2 batch sizes x 5 learning rates x 3 dropouts x 3 weight decays = 270 settings per layer.
 grid:
   layer: [each, weighted_sum]           # each = every encoder layer on its own (LayerSelector); weighted_sum =
                                         # MARBLE's LayerWeightedSum over all layers
-  standardize: [false, true]            # z-score each feature with training-split statistics (sklearn StandardScaler)
-  hidden_layers: [[], [512], [1024], [512, 512]]   # MARBLE: MLPDecoder hidden_layers; [] = linear
+  hidden_layers: [[512], [1024], [512, 512]]       # MARBLE: MLPDecoder hidden_layers
   batch_size: [64, 256]                 # MARBLE: data batch_size x trainer.accumulate_grad_batches x GPUs (DDP)
   lr: [1.0e-5, 1.0e-4, 1.0e-3, 3.0e-3, 1.0e-2]      # MARBLE: optimizer lr
   dropout: [0.25, 0.5, 0.75]            # MARBLE: MLPDecoder dropout

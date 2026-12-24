@@ -8,20 +8,21 @@ through the frozen encoder once (bf16 autocast, as the configs' `precision: bf16
         <out>/{split}.pt   {"feats": [N, L, H] float32, "labels": [N, ...], "keys": N track keys}
     frame-level tasks (--per_frame: chords, beats): every frame kept
         <out>/{split}.npy  [N, L, T, H] bf16 features, kept on disk (stored as int16 bits; read with load_split)
-        <out>/{split}.pt   {"labels": [N, T, ...], "keys": N track keys, "frame_sum", "frame_sq_sum": [L, H] float64
-                            sums over the split's frames, for z-scoring}
+        <out>/{split}.pt   {"labels": [N, T, ...], "keys": N track keys}
+    <out>/config.yaml      the probe config as used (--pre_trained_folder filled in); run.py reads the task
+                           settings from it and builds the MARBLE config of the selected probe on it
     <out>/meta.json        config, encoder, clip and track counts, MARBLE commit, timing
 
 Averaging over time before choosing or mixing layers is exact for MARBLE's clip-level probes: layer selection,
 the learned layer weighted sum and TimeAvgPool are all linear, so their order does not matter.
 
 Usage (from the MARBLE root):
-    python -m marble.grid_search.extract -c configs/probe.MERT-v1-95M.GS.yaml --out <cache_root>/GS/MERT-v1-95M
+    python -m marble.grid_search.extract -c configs/probe.UMT.GS.yaml --pre_trained_folder <encoder folder> \
+        --out <features>/GS/<encoder>
     python -m marble.grid_search.extract -c configs/probe.MERT-v1-95M.Chords1217.yaml --per_frame \
-        --out <cache_root>/Chords1217/MERT-v1-95M
+        --out <features>/Chords1217/MERT-v1-95M
 """
 import argparse
-import hashlib
 import json
 import subprocess
 import time
@@ -92,8 +93,6 @@ def extract_split(encoder: torch.nn.Module, dataset, batch_size: int, num_worker
         frame-level tasks (frames_path given): 
             "labels": [N, T, ...] one per frame, cropped with the features to the shorter of the two
             "keys":   N track keys
-            "frame_sum", "frame_sq_sum": [L, H] float64 sums of x and x^2 over the split's frames; the training
-                      split's give the mean and std for z-scoring without reading the features again
             The features [N, L, T, H] are not in the dict: too large for memory, they are written batch by batch
             to frames_path (bf16) and read from disk as training needs them.
     """
@@ -119,24 +118,20 @@ def extract_split(encoder: torch.nn.Module, dataset, batch_size: int, num_worker
             if frames is None:                                      # [N, L, T, H], bf16 bits as int16
                 frames = np.lib.format.open_memmap(frames_path, mode="w+", dtype=np.int16,
                                                    shape=(len(dataset), *h.shape[1:]))
-                frame_sum = torch.zeros(h.shape[1], h.shape[3], dtype=torch.float64, device=h.device)
-                frame_sq_sum = torch.zeros_like(frame_sum)
             frames[start:start + len(h)] = h.view(torch.int16).cpu().numpy()
             start += len(h)
-            frame_sum += h.double().sum(dim=(0, 2))
-            frame_sq_sum += h.double().square().sum(dim=(0, 2))
         labels.append(y)                                            # [B, ...] per clip, or [B, t, ...] per frame
     if frames_path is None:
         return {"feats": torch.cat(feats), "labels": torch.cat(labels), "keys": keys}
     frames.flush()
-    return {"labels": torch.cat(labels), "keys": keys, "frame_sum": frame_sum.cpu(), "frame_sq_sum": frame_sq_sum.cpu()}
+    return {"labels": torch.cat(labels), "keys": keys}
 
 
-def load_split(cache_dir: str, split: str) -> dict:
+def load_split(cached_feature_dir: str, split: str) -> dict:
     """
     Read one split of a cache written by this script.
     Input:
-        cache_dir: the cache folder
+        cached_feature_dir: the cache folder
         split: "train", "val" or "test"
     Output:
         the dict extract_split returned, on the CPU (N clips, L layers, T frames, H hidden size)
@@ -148,13 +143,12 @@ def load_split(cache_dir: str, split: str) -> dict:
             "feats":  [N, L, T, H] bf16, memory-mapped from {split}.npy: read from disk only where it is indexed
             "labels": [N, T, ...] one per frame
             "keys":   N track keys
-            "frame_sum", "frame_sq_sum": [L, H] float64 sums of x and x^2 over the split's frames, for z-scoring
     Example:
         GiantSteps train, UMT encoder: "feats" [3687, 25, 384], "labels" [3687] key classes 0-23,
         "keys" 3687 song ids such as "0005061", 923 distinct
     """
-    data = torch.load(Path(cache_dir) / f"{split}.pt")
-    frames = Path(cache_dir) / f"{split}.npy"
+    data = torch.load(Path(cached_feature_dir) / f"{split}.pt")
+    frames = Path(cached_feature_dir) / f"{split}.npy"
     if frames.exists():
         data["feats"] = torch.from_numpy(np.load(frames, mmap_mode="c")).view(torch.bfloat16)
     return data
@@ -173,18 +167,22 @@ def git_state() -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Cache encoder features for a MARBLE probe task.")
     parser.add_argument("-c", "--config", required=True, help="MARBLE probe config, e.g. configs/probe.MERT-v1-95M.GS.yaml")
+    parser.add_argument("--pre_trained_folder", help="encoder weights folder, replacing the config's "
+                        "model.init_args.encoder.init_args.pre_trained_folder")
     parser.add_argument("--out", required=True, help="output folder; must not exist yet")
     parser.add_argument("--per_frame", action="store_true", help="keep every frame (frame-level tasks)")
     args = parser.parse_args()
 
-    text = Path(args.config).read_text()
-    cfg = yaml.safe_load(text)
+    cfg = yaml.safe_load(Path(args.config).read_text())
+    if args.pre_trained_folder:
+        cfg["model"]["init_args"]["encoder"]["init_args"]["pre_trained_folder"] = args.pre_trained_folder
     check_deterministic(cfg["data"])
     out = Path(args.out)
     if out.exists():
         raise FileExistsError(f"{out} exists; never overwrite a cache")
     partial = out.with_name(out.name + ".partial")              # renamed to `out` only when every split is done
     partial.mkdir(parents=True, exist_ok=True)
+    (partial / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
 
     datamodule = instantiate_from_config(cfg["data"])
     datamodule.setup("fit")                                     # builds train, val and test
@@ -192,7 +190,6 @@ def main() -> None:
 
     meta = {
         "config": args.config,
-        "config_sha256": hashlib.sha256(text.encode()).hexdigest(),
         "encoder": cfg["model"]["init_args"]["encoder"],
         "per_frame": args.per_frame,
         "precision": "bf16 autocast; " + ("frames stored in bf16" if args.per_frame else "time average in float32"),

@@ -2,7 +2,7 @@
 Read a grid file and a MARBLE probe config into concrete probe settings.
 
 A setting is a dict with the keys
-    layer (int, or "weighted_sum"), standardize (bool), hidden_layers (tuple), dropout (float),
+    layer (int, or "weighted_sum"), hidden_layers (tuple), dropout (float),
     batch_size (int), lr (float), weight_decay (float).
 """
 import itertools
@@ -10,20 +10,19 @@ import itertools
 import yaml
 
 # The keys of the grid file's `grid` section, which are also the keys of every setting.
-KEYS = {"layer", "standardize", "hidden_layers", "batch_size", "lr", "dropout", "weight_decay"}
+KEYS = {"layer", "hidden_layers", "batch_size", "lr", "dropout", "weight_decay"}
 
 
 def typecast(setting: dict) -> dict:
     """
     Give a setting fixed types (hidden_layers a tuple, so settings can be compared and grouped).
     Input:
-        setting: dict with the 7 setting keys
+        setting: dict with the 6 setting keys
     Output:
         new dict with the same keys
     """
     return {
         "layer": setting["layer"] if setting["layer"] == "weighted_sum" else int(setting["layer"]),
-        "standardize": bool(setting["standardize"]),
         "hidden_layers": tuple(int(h) for h in setting["hidden_layers"]),
         "dropout": float(setting["dropout"]),
         "batch_size": int(setting["batch_size"]),
@@ -42,7 +41,7 @@ def get_all_probe_settings(grid: dict, num_layers: int) -> list[dict]:
     Output:
         list of settings, in grid order
     Example:
-        layer [each, weighted_sum] with L = 25 and the JukeMIR grid -> 26 x 144 = 3744 settings
+        layer [each, weighted_sum] with L = 25 and the JukeMIR grid -> 26 x 54 = 1404 settings
     """
     if set(grid) != KEYS:
         raise ValueError(f"grid keys must be exactly {sorted(KEYS)}; got {sorted(grid)}")
@@ -136,7 +135,7 @@ def group_batchable_settings(settings: list[dict], probes_per_stack: int | None 
     forward and one backward pass for all of them, with batched matrix multiplies (torch.bmm) over the probes.
     That needs the same parameter shapes and the same batches per epoch, i.e. the same hidden layers and the
     same batch size. Everything else may differ within a group, as a per-probe index or number: layer (which
-    slice of the features), standardize (raw or z-scored copy), dropout rate, learning rate and weight decay.
+    slice of the features), dropout rate, learning rate and weight decay.
     Groups larger than probes_per_stack are split, to bound GPU memory (frame-level tasks).
     Input:
         settings: list of settings
@@ -144,7 +143,7 @@ def group_batchable_settings(settings: list[dict], probes_per_stack: int | None 
     Output:
         list of groups, each a list of setting indices
     Example:
-        JukeMIR grid, 25 layers: 4 groups (linear / MLP[512] x batch 64 / 256) of 468 or 1404 settings
+        JukeMIR grid, 25 layers: 2 groups (batch 64 / 256) of 702 settings
     """
     groups = {}
     for i, s in enumerate(settings):
@@ -158,12 +157,12 @@ def describe(setting: dict) -> str:
     Input:
         setting
     Output:
-        one-line description, e.g. "layer 8, raw, MLP(512), batch 64, lr 1e-03, dropout 0.2, wd 0"
+        one-line description, e.g. "layer 8, MLP[512], batch 64, lr 1e-03, dropout 0.2, wd 0"
     """
     head = f"MLP{list(setting['hidden_layers'])}" if setting["hidden_layers"] else "linear"
     layer = setting["layer"] if setting["layer"] == "weighted_sum" else f"layer {setting['layer']}"
     wd = "0" if setting["weight_decay"] == 0 else f"{setting['weight_decay']:.0e}"
-    return (f"{layer}, {'z-scored' if setting['standardize'] else 'raw'}, {head}, batch {setting['batch_size']}, "
+    return (f"{layer}, {head}, batch {setting['batch_size']}, "
             f"lr {setting['lr']:.0e}, dropout {setting['dropout']:g}, wd {wd}")
 
 
@@ -178,7 +177,7 @@ def validation_summary(setting: dict, results: dict, i: int) -> dict:
     Output:
         {"setting", "describe", "val": {"best_epoch", "last_epoch"}, "best_epoch", "epochs", "stopped_by"}
     Example:
-        {"setting": {...}, "describe": "layer 6, raw, MLP[512], batch 256, lr 1e-03, dropout 0.75, wd 1e-03",
+        {"setting": {...}, "describe": "layer 6, MLP[512], batch 256, lr 1e-03, dropout 0.75, wd 1e-03",
          "val": {"best_epoch": 0.6932, "last_epoch": ...}, "best_epoch": 30, "epochs": 51,
          "stopped_by": "early_stopping"}
     """

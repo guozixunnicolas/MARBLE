@@ -41,7 +41,8 @@ from marble.core.base_task import BaseTask
 from marble.core.utils import get_obj_from_str, instantiate_from_config
 from marble.grid_search.dbn import BatchedDBN
 from marble.grid_search.extract import extract_split, load_split
-from marble.grid_search.run import normalize_data, per_probe_loss, score_test_split, validation_scores, zscore_stats
+from marble.grid_search.marble_config import find_mlps
+from marble.grid_search.run import per_probe_loss, prepare_batch, score_test_split, validation_scores
 from marble.grid_search.scoring import (LOSSES, MONITOR_METRICS, VALIDATE_PER_SONG, TrackMerger, average_ranks,
                                         identity, macro_auroc, metric_score, monitor_factory)
 from marble.grid_search.stacked import (ProbeGroup, StackedAdam, StackedEarlyStop, StackedPlateau, StackedProbes,
@@ -96,11 +97,6 @@ def _marble_copy(model: StackedProbes, p: int, layer: torch.Tensor, num_layers: 
     return probe
 
 
-def _frame_stats(feats: torch.Tensor) -> dict:
-    """The frame sums extract.py stores for a per-frame split [N, L, T, H]."""
-    return {"frame_sum": feats.double().sum(dim=(0, 2)), "frame_sq_sum": feats.double().square().sum(dim=(0, 2))}
-
-
 def _check_stack_matches_marble(hidden: list, per_frame: bool) -> None:
     torch.manual_seed(0)
     n, num_layers, in_dim, out_dim, batch, steps, frames = 40, 4, 6, 5, 8, 25, 3
@@ -108,17 +104,12 @@ def _check_stack_matches_marble(hidden: list, per_frame: bool) -> None:
     y = torch.randint(out_dim, (n, frames) if per_frame else (n,))
     if per_frame:
         y[torch.rand(y.shape) < 0.3] = -1                                  # chord frames MARBLE ignores
-    split = {"feats": feats, **(_frame_stats(feats) if per_frame else {})}
-    mean, std = (s.double() for s in zscore_stats(split, per_frame, "cpu"))
-    zscored = (feats - mean[:, None]) / std[:, None] if per_frame else (feats - mean) / std
     (loss_cfg,) = load_yaml(CHORD_CONFIG if per_frame else GS_CONFIG)["model"]["init_args"]["losses"]
     loss_fn, marble_loss = per_probe_loss([loss_cfg], [1.0]), instantiate_from_config(loss_cfg)
     layer = torch.tensor([0, 3, -1, -1])
-    standardize = torch.tensor([False, True, False, True])
     lr = torch.tensor([1e-2, 1e-3, 3e-3, 1e-2], dtype=torch.float64)
     wd = torch.tensor([0.0, 1e-3, 1e-4, 1e-2], dtype=torch.float64)
-    model = StackedProbes(layer, standardize, torch.zeros(4), num_layers, in_dim, tuple(hidden), out_dim,
-                          torch.nn.ReLU())
+    model = StackedProbes(layer, torch.zeros(4), num_layers, in_dim, tuple(hidden), out_dim, torch.nn.ReLU())
     opt = StackedAdam(model, lr.clone(), wd)
 
     probes = [_marble_copy(model, p, layer, num_layers, in_dim, hidden, out_dim, per_frame) for p in range(4)]
@@ -129,28 +120,28 @@ def _check_stack_matches_marble(hidden: list, per_frame: bool) -> None:
     for _ in range(steps):
         idx = torch.randint(n, (batch,), generator=gen)                    # every probe on the same segments
         model.train()
-        x, rows_y = normalize_data(feats[idx], y[idx], mean, std)
+        x, rows_y = prepare_batch(feats[idx], y[idx], "cpu")
         loss = loss_fn(model(x), rows_y)
         model.zero_grad(set_to_none=True)
         loss.sum().backward()
         opt.step(active)
         for p in range(4):
-            out = _marble_forward(probes[p], (zscored if standardize[p] else feats)[idx])
+            out = _marble_forward(probes[p], feats[idx])
             optims[p].zero_grad()
             marble_loss(out, y[idx]).backward()
             optims[p].step()
 
     model.eval()
     with torch.no_grad():
-        stacked = model(normalize_data(feats, y, mean, std)[0])                    # [P, rows, C]
+        stacked = model(prepare_batch(feats, y, "cpu")[0])                         # [P, rows, C]
         for p in range(4):
-            separate = _marble_forward(probes[p], zscored if standardize[p] else feats).reshape(-1, out_dim)
+            separate = _marble_forward(probes[p], feats).reshape(-1, out_dim)
             assert torch.allclose(stacked[p], separate, atol=1e-10), (hidden, per_frame, p)
 
     # An inactive probe keeps its parameters.
     before = [w.detach().clone() for w in model.weights]
     model.train()
-    x, rows_y = normalize_data(feats[:batch], y[:batch], mean, std)
+    x, rows_y = prepare_batch(feats[:batch], y[:batch], "cpu")
     loss = loss_fn(model(x), rows_y).sum()
     model.zero_grad(set_to_none=True)
     loss.backward()
@@ -197,12 +188,11 @@ def _check_train_stacks_match_serial(hidden: list, multilabel: bool = False, mic
         labels = scores.argmax(-1)
         noisy = torch.rand(len(labels)) < 0.2
         labels[noisy] = torch.randint(out_dim, (int(noisy.sum()),))           # ... with 20% label noise
-    mean, std = zscore_stats({"feats": feats[:n_train]}, False, "cpu")
-    x_all, _ = normalize_data(feats, labels, mean, std)                              # [2, N, L, H]: raw, z-scored
-    x, x_val, x_test = x_all[:, :n_train], x_all[:, n_train:n_train + n_val], x_all[:, n_train + n_val:]
+    prepare = partial(prepare_batch, device="cpu")
+    f_train, f_val, f_test = feats[:n_train], feats[n_train:n_train + n_val], feats[n_train + n_val:]   # [N, L, H]
     y, y_val = labels[:n_train], labels[n_train:n_train + n_val]
+    x_val, x_test = prepare(f_val, y_val)[0], prepare(f_test, labels[n_train + n_val:])[0]  # stacks' input [L, N, H]
     layer = torch.tensor([0, 1, -1, 3, -1, 1])
-    standardize = torch.tensor([False, True, False, True, True, False])
     lr = torch.tensor([3e-2, 1e-2, 3e-2, 3e-3, 1e-2, 1e-1], dtype=torch.float64)
     wd = torch.tensor([0.0, 1e-3, 1e-2, 0.0, 1e-4, 1e-3], dtype=torch.float64)
     plateau_kwargs = dict(factor=0.5, patience=1, threshold=1e-4, threshold_mode="rel", cooldown=0, min_lr=0.0,
@@ -212,8 +202,8 @@ def _check_train_stacks_match_serial(hidden: list, multilabel: bool = False, mic
 
     stacks, serial = [], {}
     for size, idx in members.items():
-        model = StackedProbes(layer[idx], standardize[idx], torch.zeros(len(idx)), num_layers, in_dim, tuple(hidden),
-                              out_dim, torch.nn.ReLU())
+        model = StackedProbes(layer[idx], torch.zeros(len(idx)), num_layers, in_dim, tuple(hidden), out_dim,
+                              torch.nn.ReLU())
         opt = StackedAdam(model, lr[idx].clone(), wd[idx])
         stacks.append(ProbeGroup(model, opt, StackedPlateau(opt, **plateau_kwargs),
                                  StackedEarlyStop(len(idx), patience=es_patience, min_delta=0.0,
@@ -233,20 +223,19 @@ def _check_train_stacks_match_serial(hidden: list, multilabel: bool = False, mic
         with torch.no_grad():
             return [-loss_fn(m(x_val), y_val).double() for m in models]
 
-    # The shuffles have their own generator, so other random draws (dropout) do not change them. Seed 12: in every
+    # The shuffles have their own generator, so other random draws (dropout) do not change them. Seed 13: in every
     # case some probes stop early and some reach max_epochs, so both endings are compared
-    orders, shuffle = [], torch.Generator().manual_seed(12)
+    orders, shuffle = [], torch.Generator().manual_seed(13)
     def epoch_batches(size: int):
         order = torch.randperm(n_train, generator=shuffle)
         orders.append(order)
-        return ((feats[:n_train][i], y[i]) for i in order.split(size))
+        return ((f_train[i], y[i]) for i in order.split(size))
 
-    records = train_stacks(stacks, epoch_batches, partial(normalize_data, mean=mean, std=std), loss_fn, evaluate,
-                           max_epochs, micro_batch_size)
+    records = train_stacks(stacks, epoch_batches, prepare, loss_fn, evaluate, max_epochs, micro_batch_size)
 
     def train_serial(p: int, size: int) -> dict:
         """Probe p alone, on the shuffles train_stacks drew."""
-        probe, s = serial[p], int(standardize[p])
+        probe = serial[p]
         opt_p = torch.optim.Adam(probe.parameters(), lr=float(lr[p]), weight_decay=float(wd[p]))
         sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt_p, mode="max", **plateau_kwargs)
         es = EarlyStopping(monitor="val", mode="max", patience=es_patience)
@@ -254,14 +243,14 @@ def _check_train_stacks_match_serial(hidden: list, multilabel: bool = False, mic
         for epoch, order in enumerate(orders):
             probe.train()
             for idx in order.split(size):
-                loss = serial_loss(_marble_forward(probe, x[s, idx]), y[idx])
+                loss = serial_loss(_marble_forward(probe, f_train[idx]), y[idx])
                 opt_p.zero_grad()
                 loss.backward()
                 opt_p.step()
             probe.eval()
             with torch.no_grad():
-                val = -serial_loss(_marble_forward(probe, x_val[s]), y_val).double()
-                test = _marble_forward(probe, x_test[s])
+                val = -serial_loss(_marble_forward(probe, f_val), y_val).double()
+                test = _marble_forward(probe, f_test)
             out["val_curve"].append(float(val))
             if val > out["best_val"]:
                 out.update(best_val=float(val), best_epoch=epoch, best_test_logits=test)
@@ -311,22 +300,20 @@ def test_train_stacks_match_serial() -> None:
 
 
 def test_single_layer_stack_matches_marble() -> None:
-    """A stack without weighted-sum probes (its input gathered in one step) gives each probe MARBLE's output, on raw
-    and z-scored features, per clip and per frame."""
+    """A stack without weighted-sum probes (its input gathered in one step) gives each probe MARBLE's output, per clip
+    and per frame."""
     torch.manual_seed(0)
     num_layers, in_dim, out_dim = 4, 6, 5
-    layer, standardize = torch.tensor([0, 3, 1, 3]), torch.tensor([False, True, True, False])
-    model = StackedProbes(layer, standardize, torch.zeros(4), num_layers, in_dim, (7,), out_dim, torch.nn.ReLU()).eval()
+    layer = torch.tensor([0, 3, 1, 3])
+    model = StackedProbes(layer, torch.zeros(4), num_layers, in_dim, (7,), out_dim, torch.nn.ReLU()).eval()
     for per_frame in (False, True):
         feats = torch.randn((10, num_layers, 3, in_dim) if per_frame else (10, num_layers, in_dim))
-        mean, std = torch.randn(num_layers, in_dim), torch.rand(num_layers, in_dim) + 0.5
-        x, _ = normalize_data(feats, torch.zeros(10, 3) if per_frame else torch.zeros(10), mean, std)
-        zscored = (feats - mean[:, None]) / std[:, None] if per_frame else (feats - mean) / std
+        x, _ = prepare_batch(feats, torch.zeros(10, 3) if per_frame else torch.zeros(10), "cpu")
         with torch.no_grad():
             logits = model(x)                                                    # [P, R, C]
             for p in range(4):
                 probe = _marble_copy(model, p, layer, num_layers, in_dim, [7], out_dim, per_frame).eval()
-                expected = _marble_forward(probe, zscored if standardize[p] else feats)
+                expected = _marble_forward(probe, feats)
                 torch.testing.assert_close(logits[p], expected.reshape(-1, out_dim))
 
 
@@ -344,19 +331,18 @@ def test_dropout_rate_and_scale() -> None:
 
 
 def test_bf16_input_gives_same_logits() -> None:
-    """Under bf16 autocast, feeding the probes bf16 features (normalize_data's dtype) changes no logit."""
+    """Under bf16 autocast, feeding the probes bf16 features (prepare_batch's dtype) changes no logit."""
     if not torch.cuda.is_available():
         print("no GPU: skipped")
         return
     torch.manual_seed(0)
     num_layers, in_dim, out_dim = 4, 16, 5
     feats, labels = torch.randn(6, num_layers, 20, in_dim), torch.randint(out_dim, (6, 20))     # per frame
-    mean, std = torch.randn(num_layers, in_dim).cuda(), torch.rand(num_layers, in_dim).cuda() + 0.5
-    model = StackedProbes(torch.tensor([0, 3, -1, -1]), torch.tensor([False, True, False, True]), torch.zeros(4),
-                          num_layers, in_dim, (8,), out_dim, torch.nn.ReLU(), torch.bfloat16).cuda().eval()
+    model = StackedProbes(torch.tensor([0, 3, -1, -1]), torch.zeros(4), num_layers, in_dim, (8,), out_dim,
+                          torch.nn.ReLU(), torch.bfloat16).cuda().eval()
     with torch.no_grad():
-        fp32 = model(normalize_data(feats, labels, mean, std)[0])
-        bf16 = model(normalize_data(feats, labels, mean, std, torch.bfloat16)[0])
+        fp32 = model(prepare_batch(feats, labels, "cuda")[0])
+        bf16 = model(prepare_batch(feats, labels, "cuda", torch.bfloat16)[0])
     assert torch.equal(fp32, bf16)
 
 
@@ -386,11 +372,11 @@ def test_compiled_adam_matches_plain() -> None:
     # StackedAdam on stacks of new probe counts compiles nothing again (past 8 compiles torch.compile would fall back
     # to the plain update)
     def train_step(n_probes: int) -> None:
-        model = StackedProbes(torch.tensor([0, -1] * (n_probes // 2)), torch.zeros(n_probes, dtype=torch.bool),
-                              torch.zeros(n_probes), 4, 6, (7,), 5, torch.nn.ReLU()).cuda()
+        model = StackedProbes(torch.tensor([0, -1] * (n_probes // 2)), torch.zeros(n_probes), 4, 6, (7,), 5,
+                              torch.nn.ReLU()).cuda()
         opt = StackedAdam(model, torch.full((n_probes,), 1e-3, dtype=torch.float64, device="cuda"),
                           torch.zeros(n_probes, dtype=torch.float64, device="cuda"))
-        model(torch.randn(2, 3, 4, 6, device="cuda")).sum().backward()          # x: [raw/z-scored, R, L, H]
+        model(torch.randn(4, 3, 6, device="cuda")).sum().backward()             # x: [L, R, H]
         opt.step(torch.ones(n_probes, dtype=torch.bool, device="cuda"))
 
     train_step(4)
@@ -729,18 +715,17 @@ def test_scores_match_marble_clip_level() -> None:
                         EMO_CONFIG: torch.randn(tracks, out_dim, generator=gen)}[config]
         labels = track_labels.repeat_interleave(clips, dim=0)[order]
         split = {"feats": torch.randn(len(keys), num_layers, in_dim, generator=gen), "labels": labels}
-        mean, std = zscore_stats(split, False, "cpu")
-        normalize = partial(normalize_data, mean=mean, std=std)
-        model = StackedProbes(torch.tensor([0, 2, -1]), torch.tensor([False, True, True]), torch.zeros(3), num_layers,
-                              in_dim, (16,), out_dim, torch.nn.ReLU()).eval()
+        prepare = partial(prepare_batch, device="cpu")
+        model = StackedProbes(torch.tensor([0, 2, -1]), torch.zeros(3), num_layers, in_dim, (16,), out_dim,
+                              torch.nn.ReLU()).eval()
         per_song = task_cfg["model"]["class_path"] in VALIDATE_PER_SONG           # GS, EMO: segments; MTT: songs
         val_keys = keys if per_song else range(len(keys))                           # as run.py's main
         new_monitor = monitor_factory(monitor, metric_cfg, transform, TrackMerger(val_keys, labels),
                                       None if per_song else batch)
-        (val,) = validation_scores([model], split, 32, normalize, new_monitor)
-        test = score_test_split(model, split, batch, normalize, task_cfg, transform, TrackMerger(keys, labels))
+        (val,) = validation_scores([model], split, 32, prepare, new_monitor)
+        test = score_test_split(model, split, batch, prepare, task_cfg, transform, TrackMerger(keys, labels))
         with torch.no_grad():
-            clip_logits = model(normalize(split["feats"], labels)[0])
+            clip_logits = model(prepare(split["feats"], labels)[0])
         for p in range(3):                                          # MARBLE's way, one probe at a time
             merged = transform(torch.stack([clip_logits[p, groups[k]].mean(0) for k in sorted(groups)]))
             merged_labels = torch.stack([labels[groups[k][0]] for k in sorted(groups)])
@@ -763,20 +748,18 @@ def test_scores_match_marble_frame_level() -> None:
     """
     gen = torch.Generator().manual_seed(6)
     num_layers, in_dim, n_probes = 3, 8, 2
-    layer, standardize = torch.tensor([1, -1]), torch.tensor([False, True])
+    layer = torch.tensor([1, -1])
+    prepare = partial(prepare_batch, device="cpu")
 
     task_cfg = load_yaml(CHORD_CONFIG)
     batch, segments, frames = task_cfg["data"]["init_args"]["batch_size"], 20, 6
     feats = torch.randn(segments, num_layers, frames, in_dim, generator=gen)
     labels = torch.randint(-1, 25, (segments, frames), generator=gen)
-    split = {"feats": feats, "labels": labels, **_frame_stats(feats)}
-    mean, std = zscore_stats(split, True, "cpu")
-    normalize = partial(normalize_data, mean=mean, std=std)
-    model = StackedProbes(layer, standardize, torch.zeros(n_probes), num_layers, in_dim, (16,), 25,
-                          torch.nn.ReLU()).eval()
-    scores = score_test_split(model, split, batch, normalize, task_cfg, identity, None)
+    split = {"feats": feats, "labels": labels}
+    model = StackedProbes(layer, torch.zeros(n_probes), num_layers, in_dim, (16,), 25, torch.nn.ReLU()).eval()
+    scores = score_test_split(model, split, batch, prepare, task_cfg, identity, None)
     with torch.no_grad():
-        logits = model(normalize(feats, labels)[0]).view(n_probes, segments, frames, 25)
+        logits = model(prepare(feats, labels)[0]).view(n_probes, segments, frames, 25)
     for p in range(n_probes):
         metric = instantiate_from_config(task_cfg["model"]["init_args"]["metrics"]["test"]["acc"])
         expected = sum(float(metric(logits[p, s:s + batch], labels[s:s + batch])) * len(labels[s:s + batch])
@@ -791,14 +774,11 @@ def test_scores_match_marble_frame_level() -> None:
     labels = torch.zeros(segments, frames, 2)
     labels[:, ::fps // 2, 0] = 1                                      # a beat every half second ...
     labels[:, ::2 * fps, 1] = 1                                       # ... a downbeat every 4 beats
-    split = {"feats": feats, "labels": labels, **_frame_stats(feats)}
-    mean, std = zscore_stats(split, True, "cpu")
-    normalize = partial(normalize_data, mean=mean, std=std)
-    model = StackedProbes(layer, standardize, torch.zeros(n_probes), num_layers, in_dim, (16,), 3,
-                          torch.nn.ReLU()).eval()
-    scores = score_test_split(model, split, batch, normalize, task_cfg, torch.sigmoid, None)
+    split = {"feats": feats, "labels": labels}
+    model = StackedProbes(layer, torch.zeros(n_probes), num_layers, in_dim, (16,), 3, torch.nn.ReLU()).eval()
+    scores = score_test_split(model, split, batch, prepare, task_cfg, torch.sigmoid, None)
     with torch.no_grad():
-        logits = model(normalize(feats, labels)[0]).view(n_probes, segments, frames, 3)
+        logits = model(prepare(feats, labels)[0]).view(n_probes, segments, frames, 3)
     dbn = DBNBeatTrackingProcessor(fps=fps)
     for p in range(n_probes):                                         # MARBLE's test_step, segment by segment
         for name, head in (("beat_f1", 0), ("downbeat_f1", 1)):
@@ -830,15 +810,19 @@ def test_validate_per_song_matches_marble() -> None:
 
 def test_grid_expansion() -> None:
     settings = get_all_probe_settings(load_yaml(GRID)["grid"], num_layers=25)
-    assert len(settings) == 26 * 144
-    assert all(s["dropout"] == 0 for s in settings if not s["hidden_layers"])
-    assert sorted(len(g) for g in group_batchable_settings(settings)) == [468, 468, 1404, 1404]
+    assert len(settings) == 26 * 54 and all(s["hidden_layers"] == (512,) for s in settings)
+    assert sorted(len(g) for g in group_batchable_settings(settings)) == [702, 702]
+    # A linear probe has no dropout (MLPDecoder drops out after hidden layers only): its dropout values collapse
+    small = {"layer": [0], "hidden_layers": [[], [8]], "batch_size": [4], "lr": [1e-3], "dropout": [0.25, 0.5],
+             "weight_decay": [0.0]}
+    linear = [s for s in get_all_probe_settings(small, num_layers=1) if not s["hidden_layers"]]
+    assert len(linear) == 1 and linear[0]["dropout"] == 0
     per_stack = load_yaml(GRID)["training"]["frame_probes_per_stack"]                    # frame-level tasks
     groups = group_batchable_settings(settings, per_stack)
     assert sorted(i for g in groups for i in g) == list(range(len(settings)))
     assert all(len(g) <= per_stack and len({(settings[i]["hidden_layers"], settings[i]["batch_size"]) for i in g}) == 1
                for g in groups)
-    assert len(groups) == 2 * math.ceil(468 / per_stack) + 2 * math.ceil(1404 / per_stack)
+    assert len(groups) == 2 * math.ceil(702 / per_stack)
 
 
 def test_merge_cfg() -> None:
@@ -867,7 +851,7 @@ def test_merge_cfg() -> None:
 def test_extract_per_frame(tmp_path: Path) -> None:
     """
     extract_split keeps every frame in bf16 on disk (read back by load_split), crops labels to the encoder's frames,
-    stores frame sums for z-scoring, stacks beat-tracking dict labels, and refuses a larger frame mismatch;
+    stacks beat-tracking dict labels, and refuses a larger frame mismatch;
     without frames_path it averages every layer over time.
     """
     gen = torch.Generator().manual_seed(4)
@@ -888,8 +872,6 @@ def test_extract_per_frame(tmp_path: Path) -> None:
     assert torch.equal(loaded["feats"], expected)
     assert torch.equal(loaded["labels"], torch.stack([beats[:, :frames], beats[:, :frames] / 2], dim=-1))
     assert loaded["keys"] == [f"k{i // 2}" for i in range(n)]
-    for key, value in _frame_stats(expected).items():
-        assert torch.allclose(loaded[key], value), key
 
     averaged = extract_split(Encoder(), [(a, y, k) for a, (_, y, k) in zip(audio, dataset)], 4, 0, device="cpu")
     assert torch.allclose(averaged["feats"], expected.float().mean(dim=2), atol=0.05)   # bf16 vs float32 frames
@@ -921,14 +903,14 @@ def _write_chord_cache(features: Path, gen: torch.Generator) -> None:
         feats[..., 0] += labels[:, None].float() / 10                 # some signal in the first dim
         feats = feats.bfloat16()
         np.save(features / f"{split}.npy", feats.view(torch.int16).numpy())
-        torch.save({"labels": labels, "keys": [f"{split}{i // 2}" for i in range(segments)], **_frame_stats(feats)},
-                   features / f"{split}.pt")
+        torch.save({"labels": labels, "keys": [f"{split}{i // 2}" for i in range(segments)]}, features / f"{split}.pt")
 
 
 def _run_end_to_end(tmp_path: Path, config: Path, write_cache: callable, batch_sizes: list,
                     frame_training: dict | None = None) -> None:
     """
-    Write synthetic cached features for a task, run marble.grid_search.run on them, and check the report.
+    Write synthetic cached features for a task, run marble.grid_search.run on them, and check the report and the
+    MARBLE config of the winner.
     Input:
         tmp_path: empty folder
         config: MARBLE probe config of the task
@@ -942,18 +924,17 @@ def _run_end_to_end(tmp_path: Path, config: Path, write_cache: callable, batch_s
     write_cache(features, torch.Generator().manual_seed(0))
     (features / "meta.json").write_text("{}")
     cfg = load_yaml(config)
-    (tmp_path / "config.yaml").write_text(yaml.safe_dump(cfg))
-    grid = {"layer": ["each", "weighted_sum"], "standardize": [False, True], "hidden_layers": [[], [16]],
+    (features / "config.yaml").write_text(yaml.safe_dump(cfg))
+    grid = {"layer": ["each", "weighted_sum"], "hidden_layers": [[], [16]],
             "batch_size": batch_sizes, "lr": [1e-3], "dropout": [0.5], "weight_decay": [0.0]}
     training = {**load_yaml(GRID)["training"], "max_epochs": 3, **(frame_training or {})}
     (tmp_path / "grid.yaml").write_text(yaml.safe_dump({"grid": grid, "training": training}))
     out = tmp_path / "results"
-    subprocess.run([sys.executable, "-m", "marble.grid_search.run", "-c", str(tmp_path / "config.yaml"),
-                    "--grid", str(tmp_path / "grid.yaml"), "--cache_dir", str(features), "--out", str(out)],
-                   cwd=ROOT, check=True)
+    subprocess.run([sys.executable, "-m", "marble.grid_search.run", "--cached_feature_dir", str(features),
+                    "--grid", str(tmp_path / "grid.yaml"), "--out", str(out)], cwd=ROOT, check=True)
     report = json.loads((out / "results.json").read_text())
     probes = report["probes"]
-    assert len(probes) == (num_layers + 1) * 2 * 2 * len(batch_sizes)
+    assert len(probes) == (num_layers + 1) * 2 * len(batch_sizes)
     assert all("test" not in p for p in probes)
     test_metrics = set(cfg["model"]["init_args"]["metrics"]["test"])
     for protocol in ("best_epoch", "last_epoch"):
@@ -968,14 +949,30 @@ def _run_end_to_end(tmp_path: Path, config: Path, write_cache: callable, batch_s
         assert p["val"]["last_epoch"] == curves[i, p["epochs"] - 1].item()
         assert curves[i, p["epochs"]:].isnan().all()
 
+    setting = report["winners"]["last_epoch"]["all"]["setting"]
+    marble = yaml.safe_load((out / "marble_config.yaml").read_text())
+    model = marble["model"]["init_args"]
+    layers = model["emb_transforms"][0]
+    if setting["layer"] == "weighted_sum":
+        assert layers["class_path"] == "marble.modules.transforms.LayerWeightedSum"
+    else:
+        assert layers == {"class_path": "marble.modules.transforms.LayerSelector",
+                          "init_args": {"layers": [setting["layer"]]}}
+    (mlp,) = [m for decoder in model["decoders"] for m in find_mlps(decoder)]
+    assert (mlp["hidden_layers"], mlp["dropout"]) == (setting["hidden_layers"], setting["dropout"])
+    assert (marble["optimizer"]["init_args"]["lr"], marble["optimizer"]["init_args"]["weight_decay"]) == \
+        (setting["lr"], setting["weight_decay"])
+    assert marble["trainer"]["accumulate_grad_batches"] * marble["data"]["init_args"]["batch_size"] == \
+        setting["batch_size"]
+
 
 def test_run_end_to_end(tmp_path: Path) -> None:
-    cases = {"GS": (GS_CONFIG, lambda n, gen: torch.randint(24, (n,), generator=gen)),
-             "MTT": (MTT_CONFIG, lambda n, gen: (torch.rand(n, 50, generator=gen) < 0.3).int()),
-             "EMO": (EMO_CONFIG, lambda n, gen: torch.randn(n, 2, generator=gen))}
-    for name, (config, track_labels) in cases.items():
+    cases = {"GS": (GS_CONFIG, lambda n, gen: torch.randint(24, (n,), generator=gen), 16),
+             "MTT": (MTT_CONFIG, lambda n, gen: (torch.rand(n, 50, generator=gen) < 0.3).int(), 32),
+             "EMO": (EMO_CONFIG, lambda n, gen: torch.randn(n, 2, generator=gen), 16)}
+    for name, (config, track_labels, batch) in cases.items():   # batch: a multiple of the config's (MARBLE config)
         (tmp_path / name).mkdir()
-        _run_end_to_end(tmp_path / name, config, lambda f, g: _write_clip_cache(f, g, track_labels), [16])
+        _run_end_to_end(tmp_path / name, config, lambda f, g: _write_clip_cache(f, g, track_labels), [batch])
     # Per frame; 3 probes per stack: 12 stacks of 2-3 probes; 24 segments read 8 at a time: batches of 16 from 2 reads
     (tmp_path / "Chords1217").mkdir()
     _run_end_to_end(tmp_path / "Chords1217", CHORD_CONFIG, _write_chord_cache, [8, 16],

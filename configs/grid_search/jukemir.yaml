@@ -4,14 +4,13 @@
 # monitor). How probes are trained comes from `grid` and `training` below and is the same for every task and
 # encoder; the config's own trainer, optimizer and lr_scheduler values are not used.
 #
-# Every combination of the grid's values is one probe. MARBLE's MLPDecoder has dropout only after hidden layers,
-# so for linear probes (hidden_layers: []) the dropout values are identical settings and are collapsed: 144
-# distinct settings per layer instead of JukeMIR's 216.
+# Every combination of the grid's values is one probe: 54 settings per layer. Two of JukeMIR's options are left
+# out, so that every probe is one MARBLE can train: z-scored features (MARBLE has no feature standardisation) and
+# linear probes (every MARBLE probe config uses MLPDecoder with hidden_layers [512]).
 grid:
   layer: [each, weighted_sum]           # each = every encoder layer on its own (LayerSelector); weighted_sum =
                                         # MARBLE's LayerWeightedSum over all layers
-  standardize: [false, true]            # z-score each feature with training-split statistics (sklearn StandardScaler)
-  hidden_layers: [[], [512]]            # MARBLE: MLPDecoder hidden_layers; [] = linear probe
+  hidden_layers: [[512]]                # MARBLE: MLPDecoder hidden_layers, as in all its probe configs
   batch_size: [64, 256]                 # MARBLE: data batch_size x trainer.accumulate_grad_batches x GPUs (DDP)
   lr: [1.0e-5, 1.0e-4, 1.0e-3]          # MARBLE: optimizer lr
   dropout: [0.25, 0.5, 0.75]            # MARBLE: MLPDecoder dropout

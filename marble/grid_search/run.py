@@ -1,11 +1,16 @@
 """
 Grid-search MARBLE probes on cached features (see extract.py): every setting of a grid file, on every encoder
-layer and on MARBLE's learned layer weighted sum, trained in stacks of probes at once (see stacked.py).
+layer and on MARBLE's learned layer weighted sum, trained in stacks of probes at once (see stacked.py), then write
+the MARBLE config of the selected probe.
 
 Usage (from the MARBLE root):
-    python -m marble.grid_search.run -c configs/probe.MERT-v1-95M.GS.yaml --grid configs/grid_search/jukemir.yaml \
-        --cache_dir <cache_root>/GS/MERT-v1-95M --out <results_root>/GS/MERT-v1-95M
-Writes <out>/results.json and <out>/curves.pt (validation curves of every probe).
+    python -m marble.grid_search.run --cached_feature_dir <features>/GS/<encoder> \
+        --grid configs/grid_search/jukemir.yaml --out <results>/GS/<encoder>
+The task settings come from <cached_feature_dir>/config.yaml, the probe config the features were extracted with.
+Writes to <out>:
+    results.json        winners under both test protocols, every probe's validation summary
+    curves.pt           every probe's validation curve
+    marble_config.yaml  the last_epoch winner as a MARBLE probe config (marble_config.py): python cli.py fit/test -c it
 """
 import argparse
 import copy
@@ -17,10 +22,12 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 import torch
+import yaml
 from torch.utils.data import DataLoader, Dataset
 
 from marble.core.utils import instantiate_from_config
 from marble.grid_search.extract import SPLITS, git_state, load_split
+from marble.grid_search.marble_config import build_marble_config
 from marble.grid_search.utils import (get_all_probe_settings, group_batchable_settings, load_yaml, merge_cfg,
                                       validation_summary)
 from marble.grid_search.scoring import (FRAME_TEST_DECODING, LOSSES, VALIDATE_PER_SONG, TrackMerger, metric_score,
@@ -29,48 +36,26 @@ from marble.grid_search.stacked import (ProbeGroup, StackedAdam, StackedEarlySto
                                         train_stacks)
 
 
-def zscore_stats(train: dict, per_frame_task: bool, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+def prepare_batch(feats: torch.Tensor, labels: torch.Tensor, device: torch.device,
+                  dtype: torch.dtype | None = None) -> tuple:
     """
-    Mean and standard deviation of every feature over the training split, as sklearn's StandardScaler: population
-    standard deviation, 1 for features without variance.
-    Input:
-        train: the training split of the cache (extract.load_split)
-        per_frame_task: True for a frame-level cache, whose statistics come from its saved frame sums
-        device: where to put the result
-    Output:
-        mean, std: [L, H] float32, on device
-    """
-    if per_frame_task:                                               # sums over every training frame
-        frames = train["feats"].shape[0] * train["feats"].shape[2]
-        mean = train["frame_sum"] / frames
-        std = (train["frame_sq_sum"] / frames - mean.square()).clamp(min=0).sqrt()
-    else:
-        feats = train["feats"].double()
-        mean, std = feats.mean(dim=0), feats.std(dim=0, unbiased=False)
-    std[std < 10 * torch.finfo(torch.float64).eps] = 1.0               # StandardScaler's zero-variance rule
-    return mean.to(device, torch.float32), std.to(device, torch.float32)
-
-
-def normalize_data(feats: torch.Tensor, labels: torch.Tensor, mean: torch.Tensor, std: torch.Tensor,
-                   dtype: torch.dtype | None = None) -> tuple:
-    """
-    The probes' input for a batch of segments, raw and z-scored: one row per segment (clip-level), or per frame
-    (frame-level).
+    The probes' input for a batch of segments: one row per segment (clip-level), or per frame (frame-level), with
+    the layers first so that each probe's input is one gather (StackedProbes.forward).
     Input:
         feats: [B, L, H] or [B, L, T, H]
         labels: [B, ...] or [B, T, ...]
-        mean, std: [L, H] from zscore_stats, on the device, float32
-        dtype: of x, None = mean's; torch.bfloat16 when the probes train under bf16 autocast, which rounds their
+        device: where the probes live
+        dtype: of x, None = torch's default (float32); torch.bfloat16 when the probes train under bf16 autocast, which rounds their
             input to bf16 before the first multiply anyway: the same values, half the memory to copy per probe
     Output:
-        x: [2, R, L, H], raw (0) and z-scored (1) features; R = B, or B * T
+        x: [L, R, H] features; R = B, or B * T
         y: [R, ...] labels
     """
-    f = feats.to(mean.device, mean.dtype, non_blocking=True)
-    y = labels.to(mean.device, non_blocking=True)
-    if f.dim() == 4:                                                  # [B, L, T, H] -> [B * T, L, H]
-        f, y = f.transpose(1, 2).flatten(0, 1), y.flatten(0, 1)
-    return torch.stack([f, (f - mean) / std]).to(dtype or mean.dtype), y
+    x = feats.to(device, dtype or torch.get_default_dtype(), non_blocking=True)
+    y = labels.to(device, non_blocking=True)
+    if x.dim() == 4:                                                  # [B, L, T, H] -> [L, B * T, H]
+        return x.transpose(0, 1).flatten(1, 2), y.flatten(0, 1)
+    return x.transpose(0, 1).contiguous(), y                          # [B, L, H] -> [L, B, H]
 
 
 class Segments(Dataset):
@@ -193,7 +178,6 @@ def build_probes(settings: list[dict], train_cfg: dict, num_layers: int, in_dim:
     """
     return StackedProbes(
         layer=torch.tensor([-1 if s["layer"] == "weighted_sum" else s["layer"] for s in settings]),
-        standardize=torch.tensor([s["standardize"] for s in settings]),
         drop=torch.tensor([s["dropout"] for s in settings]),
         num_layers=num_layers, in_dim=in_dim, hidden_layers=settings[0]["hidden_layers"],
         out_dim=train_cfg["out_dim"], activation=instantiate_from_config({"class_path": train_cfg["activation"]}),
@@ -225,7 +209,7 @@ def build_probe_group(settings: list[dict], train_cfg: dict, num_layers: int, in
 
 
 @torch.no_grad()
-def validation_scores(models: list[StackedProbes], val: dict, batch_size: int, normalize: callable,
+def validation_scores(models: list[StackedProbes], val: dict, batch_size: int, prepare: callable,
                       new_monitor: callable) -> list[torch.Tensor]:
     """
     After an epoch: the monitored validation metric of every probe of every model.
@@ -233,7 +217,7 @@ def validation_scores(models: list[StackedProbes], val: dict, batch_size: int, n
         models: StackedProbes
         val: the validation split of the cache
         batch_size: segments per batch; for frame-level tasks a multiple of MARBLE's batch size
-        normalize: function (feats, labels) -> (x, y), normalize_data with the training mean and std
+        prepare: function (feats, labels) -> (x, y), prepare_batch on the probes' device
         new_monitor: function () -> a fresh monitor (scoring.monitor_factory)
     Output:
         list of [P] float64, one per model
@@ -242,14 +226,14 @@ def validation_scores(models: list[StackedProbes], val: dict, batch_size: int, n
         model.eval()
     monitors = [new_monitor() for _ in models]
     for feats, labels in batches(val, batch_size, next(models[0].parameters()).device):
-        x, _ = normalize(feats, labels)
+        x, _ = prepare(feats, labels)
         for model, monitor in zip(models, monitors):
             monitor.update(model(x).float(), labels)
     return [monitor.compute() for monitor in monitors]
 
 
 @torch.no_grad()
-def score_test_split(model: StackedProbes, test: dict, batch_size: int, normalize: callable, task_cfg: dict,
+def score_test_split(model: StackedProbes, test: dict, batch_size: int, prepare: callable, task_cfg: dict,
                 transform: callable, merger: TrackMerger | None) -> list[dict]:
     """
     Test metrics of every probe of a stack, with the config's own metric classes, as MARBLE's probe tests:
@@ -261,7 +245,7 @@ def score_test_split(model: StackedProbes, test: dict, batch_size: int, normaliz
         model: StackedProbes of P probes
         test: the test split of the cache
         batch_size: MARBLE's test batch size (the config's data batch_size)
-        normalize: function (feats, labels) -> (x, y), normalize_data with the training mean and std
+        prepare: function (feats, labels) -> (x, y), prepare_batch on the probes' device
         task_cfg: probe config
         transform: the loss's transform (LOSSES)
         merger: TrackMerger of the test split for clip-level tasks, None for frame-level tasks
@@ -272,7 +256,7 @@ def score_test_split(model: StackedProbes, test: dict, batch_size: int, normaliz
     metric_cfgs, num_probes = task_cfg["model"]["init_args"]["metrics"]["test"], len(model.layer)
     device = next(model.parameters()).device
     if merger is not None:
-        logits = torch.cat([model(normalize(f, y)[0]).float() for f, y in batches(test, batch_size, device)], dim=1)
+        logits = torch.cat([model(prepare(f, y)[0]).float() for f, y in batches(test, batch_size, device)], dim=1)
         preds = transform(merger.merge(logits))
         return [{name: metric_score(cfg, preds[p], merger.labels) for name, cfg in metric_cfgs.items()}
                 for p in range(num_probes)]
@@ -281,7 +265,7 @@ def score_test_split(model: StackedProbes, test: dict, batch_size: int, normaliz
     batch_means = [dict.fromkeys(names, 0.0) for _ in range(num_probes)]
     segments = len(test["labels"])
     for feats, labels in batches(test, batch_size, device):
-        x, _ = normalize(feats, labels)
+        x, _ = prepare(feats, labels)
         logits = model(x).float().view(num_probes, *labels.shape[:2], -1).cpu()             # [P, B, T, C]
         labels = labels.cpu()                                         # the test metrics run on the CPU, as MARBLE's
         for p in range(num_probes):
@@ -316,9 +300,8 @@ def load_probes(picks: list[tuple[int, str]], settings: list[dict], where: dict,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Grid-search MARBLE probes on cached features.")
-    parser.add_argument("-c", "--config", required=True, help="MARBLE probe config the features were extracted with")
+    parser.add_argument("--cached_feature_dir", required=True, help="features written by marble.grid_search.extract")
     parser.add_argument("--grid", required=True, help="grid file, e.g. configs/grid_search/jukemir.yaml")
-    parser.add_argument("--cache_dir", required=True, help="feature cache written by marble.grid_search.extract")
     parser.add_argument("--out", required=True, help="output folder; must not exist yet")
     args = parser.parse_args()
 
@@ -327,7 +310,8 @@ def main() -> None:
         raise FileExistsError(f"{out} exists; never overwrite results")
 
     # 1. Load configs
-    task_cfg, grid_search_cfg = load_yaml(args.config), load_yaml(args.grid)
+    feature_dir = Path(args.cached_feature_dir)
+    task_cfg, grid_search_cfg = load_yaml(feature_dir / "config.yaml"), load_yaml(args.grid)
     train_cfg = merge_cfg(grid_search_cfg, task_cfg)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     autocast_dtype = torch.bfloat16 if train_cfg["precision"].startswith("bf16") and device.type == "cuda" else None
@@ -336,13 +320,12 @@ def main() -> None:
     marble_batch_size = task_cfg["data"]["init_args"]["batch_size"]
 
     # 2. Data, loss and monitored metric
-    cache = {s: load_split(args.cache_dir, s) for s in SPLITS}
+    cache = {s: load_split(feature_dir, s) for s in SPLITS}
     per_frame_task = cache["train"]["feats"].dim() == 4                      # [N, L, T, H], read from disk
     if not per_frame_task:                                                    # small: keep on the GPU
         for split in cache.values():
             split.update({k: v.to(device) for k, v in split.items() if torch.is_tensor(v)})
-    mean, std = zscore_stats(cache["train"], per_frame_task, device)
-    normalize = partial(normalize_data, mean=mean, std=std, dtype=autocast_dtype)
+    prepare = partial(prepare_batch, device=device, dtype=autocast_dtype)
     losses = model_args["losses"]
     loss_fn = per_probe_loss(losses, model_args.get("loss_weights", [1.0] * len(losses)))
     transform = LOSSES[losses[0]["class_path"]]["transform"]              # applied before metrics: sigmoid / identity
@@ -371,8 +354,8 @@ def main() -> None:
         stacks,
         epoch_batches=lambda size: batches(cache["train"], size, device,
                                            torch.randperm(len(cache["train"]["labels"]), generator=shuffle)),
-        normalize=normalize, loss_fn=loss_fn,
-        evaluate=lambda models: validation_scores(models, cache["val"], val_batch_size, normalize, new_monitor),
+        prepare=prepare, loss_fn=loss_fn,
+        evaluate=lambda models: validation_scores(models, cache["val"], val_batch_size, prepare, new_monitor),
         max_epochs=train_cfg["max_epochs"], micro_batch_size=micro_batch_size)
     seconds = round(time.time() - start, 1)
     # Gather each stack's rows into one tensor per result, in settings order: row i = settings[i]
@@ -404,7 +387,7 @@ def main() -> None:
         same = [pick for pick in picks if settings[pick[0]]["hidden_layers"] == hidden]
         model = load_probes(same, settings, where, records, build)
         merger = None if per_frame_task else TrackMerger(cache["test"]["keys"], cache["test"]["labels"]).to(device)
-        scores = score_test_split(model, cache["test"], marble_batch_size, normalize, task_cfg, transform, merger)
+        scores = score_test_split(model, cache["test"], marble_batch_size, prepare, task_cfg, transform, merger)
         test.update(zip(same, scores))
     validation_summaries = [validation_summary(s, results, i) for i, s in enumerate(settings)]
     winners = {protocol: {name: {**validation_summaries[i], "test": test[(i, protocols[protocol][1])]}
@@ -417,8 +400,8 @@ def main() -> None:
     out.mkdir(parents=True)
     validation = "frame" if per_frame_task else "song (mean segment logits)" if per_song else "segment"
     report = {
-        "config": args.config, "grid": args.grid, "cache_dir": args.cache_dir,
-        "cache_meta": json.loads((Path(args.cache_dir) / "meta.json").read_text()),
+        "grid": args.grid, "cached_feature_dir": args.cached_feature_dir,
+        "cache_meta": json.loads((feature_dir / "meta.json").read_text()),
         "marble": git_state(), "device": torch.cuda.get_device_name() if device.type == "cuda" else "cpu",
         "selection": f"{train_cfg['monitor']} per validation {validation} (as MARBLE); best_epoch: each probe tested "
                      "at its best validation epoch, last_epoch: at its last epoch (as MARBLE)",
@@ -427,6 +410,17 @@ def main() -> None:
     }
     (out / "results.json").write_text(json.dumps(report, indent=2) + "\n")
     torch.save({"settings": settings, "val_curve": results["val_curve"]}, out / "curves.pt")
+
+    # 7. The last_epoch winner as a MARBLE config, for MARBLE alone to train and test
+    winner, task = winners["last_epoch"]["all"], feature_dir.parent.name
+    marble_cfg = build_marble_config(task_cfg, winner["setting"], train_cfg, num_layers, feature_dir.name, task)
+    header = [f"# {task}: the probe selected by grid search (last_epoch protocol), for MARBLE to train and test.",
+              f"# Features: {feature_dir}",
+              f"# Grid: {args.grid}; results: {out}",
+              f"# Selected: {winner['describe']}",
+              f"# Grid scores: val {winner['val']['last_epoch']:.4f}, test "
+              + ", ".join(f"{k} {v:.4f}" for k, v in winner["test"].items())]
+    (out / "marble_config.yaml").write_text("\n".join(header) + "\n" + yaml.safe_dump(marble_cfg, sort_keys=False))
 
 
 if __name__ == "__main__":

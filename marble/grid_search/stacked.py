@@ -1,6 +1,6 @@
 """
 Many MARBLE probe heads trained at once on cached features. Every parameter carries a leading probe
-dimension P, and each probe has its own layer choice, standardisation, dropout, learning rate and weight decay.
+dimension P, and each probe has its own layer choice, dropout, learning rate and weight decay.
 
 Probe by probe, a stack reproduces what MARBLE trains for one setting, on rows of cached features:
     clip-level tasks, one row per segment (time-averaged): LayerSelector([layer]) or LayerWeightedSum -> TimeAvgPool
@@ -60,13 +60,11 @@ def dropout(x: torch.Tensor, rates: list[float]) -> torch.Tensor:
 class StackedProbes(nn.Module):
     """P probe heads of one shape: layer choice (or learned weighted sum), then MARBLE's MLPDecoder."""
 
-    def __init__(self, layer: torch.Tensor, standardize: torch.Tensor, drop: torch.Tensor, num_layers: int,
-                 in_dim: int, hidden_layers: tuple, out_dim: int, activation: nn.Module,
-                 autocast_dtype: torch.dtype | None = None):
+    def __init__(self, layer: torch.Tensor, drop: torch.Tensor, num_layers: int, in_dim: int, hidden_layers: tuple,
+                 out_dim: int, activation: nn.Module, autocast_dtype: torch.dtype | None = None):
         """
         Input:
             layer: [P] long - encoder layer each probe reads; -1 = LayerWeightedSum over all layers
-            standardize: [P] bool - read z-scored features instead of raw ones
             drop: [P] float - MLPDecoder dropout after each hidden layer
             num_layers, in_dim: L and H of the cached features
             hidden_layers: hidden sizes ([] = linear probe), shared by the stack
@@ -78,10 +76,8 @@ class StackedProbes(nn.Module):
         super().__init__()
         num_probes = len(layer)
         self.register_buffer("layer", layer)
-        self.register_buffer("standardize", standardize.long())                  # 0 raw, 1 z-scored: x's first axis
-        self.register_buffer("single_layer_probes", torch.nonzero(layer >= 0).squeeze(1))                # positions
-        self.register_buffer("weighted_sum_raw", torch.nonzero((layer < 0) & ~standardize).squeeze(1))   # positions
-        self.register_buffer("weighted_sum_zscored", torch.nonzero((layer < 0) & standardize).squeeze(1))
+        self.register_buffer("single_layer_probes", torch.nonzero(layer >= 0).squeeze(1))     # positions in the stack
+        self.register_buffer("weighted_sum_probes", torch.nonzero(layer < 0).squeeze(1))
         self.drop_rates = drop.tolist()
         # LayerWeightedSum is Conv1d(L, 1, kernel_size=1): one weight per layer and a bias. Every probe gets a row, so
         # every parameter has P rows; only weighted-sum probes use theirs, the others never affect the output.
@@ -97,22 +93,20 @@ class StackedProbes(nn.Module):
         """
         Every probe on the same rows.
         Input:
-            x: [2, R, L, H] - raw (0) and z-scored (1) features; R rows (segments, or frames), L encoder layers,
-               H hidden size
+            x: [L, R, H] - every encoder layer's features (run.prepare_batch); L layers, R rows (segments, or
+               frames), H hidden size
         Output:
             [P, R, out_dim] logits (dropout only in training mode)
         """
-        single = self.single_layer_probes
+        single, mixed = self.single_layer_probes, self.weighted_sum_probes
         with torch.autocast(x.device.type, dtype=self.autocast_dtype, enabled=self.autocast_dtype is not None):
-            if len(single) == len(self.layer):      # no weighted-sum probe: each probe's input in one gather
-                h = x[self.standardize, :, self.layer]                                     # LayerSelector, [P, R, H]
-            else:
-                h = x.new_empty(len(self.layer), x.shape[1], x.shape[-1])            # [P, R, H]: each probe's input
-                h[single] = x[self.standardize[single], :, self.layer[single]]                       # LayerSelector
-                for s, mixed in enumerate((self.weighted_sum_raw, self.weighted_sum_zscored)):     # LayerWeightedSum
-                    if len(mixed):          # only then is h's gradient needed (to learn the layer weights)
-                        h[mixed] = (torch.einsum("rlh,pl->prh", x[s], self.mix_weight[mixed])
-                                    + self.mix_bias[mixed, None, None]).to(h.dtype)
+            if not len(mixed):                      # no weighted-sum probe: each probe's input in one gather
+                h = x[self.layer]                                                          # LayerSelector, [P, R, H]
+            else:                                   # only then is h's gradient needed (to learn the layer weights)
+                h = x.new_empty(len(self.layer), x.shape[1], x.shape[2])             # [P, R, H]: each probe's input
+                h[single] = x[self.layer[single]]                                                    # LayerSelector
+                h[mixed] = (torch.einsum("lrh,pl->prh", x, self.mix_weight[mixed])                # LayerWeightedSum
+                            + self.mix_bias[mixed, None, None]).to(h.dtype)
             # MARBLE's MLPDecoder: (Linear -> activation -> Dropout) per hidden layer, then Linear to the logits.
             # With d = [H, *hidden_layers, out_dim]: weights[i] [P, d[i], d[i+1]], biases[i] [P, 1, d[i+1]].
             for i, (w, b) in enumerate(zip(self.weights, self.biases)):
@@ -257,7 +251,7 @@ class ProbeGroup:
     batch_size: int
 
 
-def train_stacks(stacks: list[ProbeGroup], epoch_batches: Callable[[int], Iterable], normalize: Callable,
+def train_stacks(stacks: list[ProbeGroup], epoch_batches: Callable[[int], Iterable], prepare: Callable,
                  loss_fn: Callable, evaluate: Callable, max_epochs: int,
                  micro_batch_size: int | None = None) -> list[dict]:
     """
@@ -272,8 +266,8 @@ def train_stacks(stacks: list[ProbeGroup], epoch_batches: Callable[[int], Iterab
     Input:
         stacks: the stacks
         epoch_batches: function (chunk size) -> iterable of (feats, labels) chunks of segments in a new random order
-        normalize: function (feats, labels) -> (x [2, R, L, H], y [R, ...]) on the device, raw and z-scored
-            features (run.normalize_data)
+        prepare: function (feats, labels) -> (x [L, R, H], y [R, ...]), the probes' input on the device
+            (run.prepare_batch)
         loss_fn: (logits [P, R, C], y [R, ...]) -> [P] mean loss of each probe
         evaluate: function (list of models) -> list of [P] float64 validation scores, one per model
         max_epochs: MARBLE's trainer.max_epochs
@@ -292,7 +286,7 @@ def train_stacks(stacks: list[ProbeGroup], epoch_batches: Callable[[int], Iterab
             last_params: {parameter name: [P, ...]}, each probe's parameters at its last epoch, the weights MARBLE
                          tests (LoadLatestCheckpointCallback)
     Example:
-        GiantSteps, our encoder, JukeMIR grid: 4 stacks (linear / MLP[512] x batch 64 / 256), P = 468 or 1404, read
+        GiantSteps, our encoder, JukeMIR grid: 2 stacks (MLP[512], batch 64 / 256), P = 702 each, read
         in chunks of 256 segments; GTZAN beat tracking: the same batch sizes, read in chunks of 32 segments
     """
     chunk = micro_batch_size or max(stack.batch_size for stack in stacks)
@@ -320,7 +314,7 @@ def train_stacks(stacks: list[ProbeGroup], epoch_batches: Callable[[int], Iterab
         for feats, labels in epoch_batches(chunk):
             for size in sorted(set(piece_size.values())):
                 for start in range(0, len(labels), size):
-                    x, y = normalize(feats[start:start + size], labels[start:start + size])
+                    x, y = prepare(feats[start:start + size], labels[start:start + size])
                     n = len(labels[start:start + size])
                     for k in live:
                         if piece_size[k] == size:

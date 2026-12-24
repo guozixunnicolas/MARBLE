@@ -47,16 +47,17 @@ python -m marble.grid_search.run --cached_feature_dir <features>/<task>/<encoder
     --grid configs/grid_search/jukemir.yaml --out <results>/<task>/<encoder>/jukemir
 ```
 
-`configs/grid_search/jukemir.yaml` is JukeMIR's grid (Castellon et al., ISMIR 2021) without its z-scoring of
-features, which MARBLE does not have: 72 settings per layer, 1,872 probes for a 25-layer encoder.
+`configs/grid_search/jukemir.yaml` is JukeMIR's grid (Castellon et al., ISMIR 2021) restricted to probes MARBLE
+can train: no z-scored features (MARBLE has no feature standardisation) and no linear probes (every MARBLE config
+uses an MLP with one hidden layer of 512). 
 
 | Setting | Values |
 |---|---|
 | layer | every layer on its own (LayerSelector), and MARBLE's learned LayerWeightedSum over all layers |
-| probe | linear, or MLP with one hidden layer of 512 |
+| probe | MLP with one hidden layer of 512 |
 | batch size | 64, 256 |
 | learning rate | 1e-5, 1e-4, 1e-3 |
-| dropout (MLP only) | 0.25, 0.5, 0.75 |
+| dropout | 0.25, 0.5, 0.75 |
 | weight decay | 0, 1e-4, 1e-3 |
 
 The results folder holds:
@@ -88,5 +89,5 @@ python cli.py test --config <results>/<task>/<encoder>/jukemir/marble_config.yam
 - `test` loads the newest checkpoint in the ModelCheckpoint `dirpath`. Give runs that overlap in time (for example
   several seeds, `--seed_everything <seed>`) their own `dirpath`.
 - Expect the scores to differ from the grid's by seed noise, since MARBLE draws its own initial weights, data order
-  and dropout masks. Expect them slightly lower on average too: the grid's score is that of the best of 1,872 probes
+  and dropout masks. Expect them slightly lower on average too: the grid's score is that of the best of 1,404 probes
   on validation, which is partly luck.
