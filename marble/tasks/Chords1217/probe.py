@@ -203,8 +203,8 @@ class ChordCrossEntropyLoss(nn.Module):
         # Only keep positions where target >= 0
         valid_mask = flat_targets >= 0            
         if valid_mask.sum() == 0:
-            # If there are no valid frames, return zero loss
-            return torch.tensor(0.0, device=logits.device)
+            # If there are no valid frames, return zero loss (still connected to the graph, so backward() works)
+            return logits.sum() * 0.0
 
         valid_logits = flat_logits[valid_mask]    # (N, C)
         valid_targets = flat_targets[valid_mask]  # (N,)
